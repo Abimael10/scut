@@ -1,143 +1,90 @@
-# scut - Simple Cut
+# scut
 
-A fast, precise MP3 cutting tool built with Rust.
+A small command line tool for cutting MP3 files without re-encoding. It uses ffmpeg's stream copy mode, so the original audio quality is preserved and memory use stays constant even for large files.
 
-## Features
+## Requirements
 
-- Frame-accurate MP3 cutting using ffmpeg stream copy
-- Minimal memory usage (constant, independent of file size)
-- Supports `MM:SS` and `SS` time formats
-- Auto-generates timestamped output filenames
+- A recent stable Rust toolchain (tested with Rust 1.98)
+- ffmpeg on your `PATH` (tested with ffmpeg 8.0)
 
-## Prerequisites
-
-- Rust 1.70+
-- ffmpeg (must be installed)
-
-### Installing ffmpeg
+Install ffmpeg with your package manager, for example:
 
 ```bash
-# Ubuntu/Debian
-sudo apt install ffmpeg
-
-# macOS
-brew install ffmpeg
-
-# Arch Linux
-sudo pacman -S ffmpeg
-
-# Or download from: https://ffmpeg.org/download.html
+sudo apt install ffmpeg        # Ubuntu or Debian
+brew install ffmpeg            # macOS
+sudo pacman -S ffmpeg          # Arch Linux
 ```
 
-## Installation
+## Install
 
 ```bash
 cargo build --release
-# Binary: target/release/scut
+# The binary is target/release/scut
 ```
-
-## How It Works
-
-1. You specify an MP3 file on your computer (e.g., `podcast.mp3`)
-2. You tell scut where to start and stop cutting (e.g., from 1:23 to 5:45)
-3. scut creates a new MP3 file with just that segment
-4. Your original file is never modified
-
-The tool reads directly from your file, no uploading or loading into memory required.
 
 ## Usage
 
-### Basic Example
+```bash
+scut --input song.mp3 --start 1:23 --end 2:45
+scut -i song.mp3 -s 1:23 -e 2:45 -o intro.mp3
+```
+
+The short and long flags are equivalent:
+
+| Flag | Meaning |
+|---|---|
+| `-i`, `--input` | Input MP3 file |
+| `-s`, `--start` | Start time |
+| `-e`, `--end` | End time |
+| `-o`, `--output` | Output file (optional) |
+
+### Time formats
+
+Use `MM:SS` or `SS`. Leading zeros and surrounding spaces are fine. Seconds in `MM:SS` must be 0 to 59, and the start must be before the end.
 
 ```bash
-# Cut from 1 minute 23 seconds to 5 minutes 45 seconds
-cargo run -- -i /path/to/podcast.mp3 -s 1:23 -e 5:45
-
-# IMPORTANT: Quote paths with spaces or special characters
-cargo run -- -i "/path/with spaces/song.mp3" -s 1:23 -e 5:45
+scut -i song.mp3 -s 0:30 -e 1:15
+scut -i song.mp3 -s 30 -e 75
 ```
 
-**What happens:**
-- Reads: `/path/to/podcast.mp3`
-- Extracts: Audio from 1:23 to 5:45
-- Creates: `podcast_cut_20250114_143022.mp3` (in current directory)
+### Output name
 
-### Important: Handling Special Characters
-
-Always **quote file paths** that contain:
-- Spaces
-- Parentheses `()`
-- Brackets `[]`
-- Special characters
+With `--output`, the path is used exactly as given. Without it, scut writes `<input stem>_cut_YYYYMMDD_HHMMSS.mp3` in the current directory, using local time.
 
 ```bash
-# ✅ Correct (quoted)
-cargo run -- -i "/path/Song (2024) [HD].mp3" -s 1:00 -e 2:00
-
-# ❌ Wrong (unquoted - bash will fail)
-cargo run -- -i /path/Song (2024) [HD].mp3 -s 1:00 -e 2:00
+scut -i song.mp3 -s 0 -e 30
+# song_cut_20261202_143022.mp3
 ```
 
-### Specify Output Location
+Existing output files are overwritten without a prompt because ffmpeg runs with `-y`.
 
-```bash
-# Save with custom name
-cargo run -- -i "/path/to/podcast.mp3" -s 1:23 -e 5:45 -o intro.mp3
+### Cut accuracy
 
-# Save to specific folder (folder must exist)
-cargo run -- -i "/path/to/podcast.mp3" -s 1:23 -e 5:45 -o "/path/to/output/intro.mp3"
+scut runs:
+
+```text
+ffmpeg -y -i INPUT -ss START -to END -c copy OUTPUT
 ```
 
-### Using Seconds Instead of Minutes
+`-c copy` avoids re-encoding. `-ss` and `-to` follow `-i` so they use absolute timestamps. Cuts land on MP3 frame boundaries, about 26 ms at 44.1 kHz, rather than exact samples.
 
-```bash
-# 90 seconds to 180 seconds (same as 1:30 to 3:00)
-cargo run -- -i /path/to/song.mp3 -s 90 -e 180
-```
+The original file is never modified.
 
-### All Options
+## Design
 
-```
--i, --input <FILE>   Path to your MP3 file (e.g., /home/user/music.mp3)
--s, --start <START>  Start time: MM:SS (e.g., 1:23) or seconds (e.g., 83)
--e, --end <END>      End time: MM:SS (e.g., 5:45) or seconds (e.g., 345)
--o, --output <FILE>  Where to save (optional, defaults to timestamped name)
-```
-
-### Real-World Examples
-
-```bash
-# Extract first 30 seconds of a song
-cargo run -- -i song.mp3 -s 0:00 -e 0:30 -o preview.mp3
-
-# Cut a 10-minute segment from a lecture
-cargo run -- -i lecture.mp3 -s 15:00 -e 25:00 -o chapter2.mp3
-
-# Remove intro from podcast (get everything from 1:30 to end)
-# First check duration: ffprobe -i podcast.mp3 -show_entries format=duration -v quiet
-cargo run -- -i podcast.mp3 -s 1:30 -e 45:00 -o no_intro.mp3
-```
-
-## Architecture
-
-Module structure following SOLID principles:
-
-- `errors.rs` - Error types
-- `time.rs` - Time parsing and validation
-- `cli.rs` - CLI argument parsing
-- `audio.rs` - Audio cutting operations
-- `main.rs` - Application orchestration
-
-Each module has a single responsibility and minimal public API.
+The whole program is one `src/main.rs` file: argument parsing, time validation, output naming, and one ffmpeg call. Keeping it small is intentional. Tests run the real binary against a fake ffmpeg, so the command line contract is checked from the outside.
 
 ## Testing
 
 ```bash
-cargo test  # 27 unit tests
+cargo test
 ```
 
-Tests were written before implementation (TDD approach).
+The default suite uses a fake ffmpeg and needs no audio files. To also check a real ffmpeg cut, install ffmpeg and run:
 
+```bash
+SCUT_REAL_FFMPEG=1 cargo test --test cli
+```
 ## License
 
 MIT
