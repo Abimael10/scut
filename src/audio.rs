@@ -164,7 +164,7 @@ mod tests {
 
         // Verify the stored values are correct
         assert_eq!(cutter.start_seconds, 1098); // 18:18
-        assert_eq!(cutter.end_seconds, 1140);   // 19:00
+        assert_eq!(cutter.end_seconds, 1140); // 19:00
 
         // Expected duration: 1140 - 1098 = 42 seconds
         let expected_duration = 42;

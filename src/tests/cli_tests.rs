@@ -7,7 +7,7 @@ mod tests {
 
     #[test]
     fn test_parse_basic_args() {
-        let args = Args::try_parse_from(&[
+        let args = Args::try_parse_from([
             "scut", "--input", "test.mp3", "--start", "1:23", "--end", "5:45",
         ])
         .unwrap();
@@ -20,7 +20,7 @@ mod tests {
 
     #[test]
     fn test_parse_with_output() {
-        let args = Args::try_parse_from(&[
+        let args = Args::try_parse_from([
             "scut",
             "--input",
             "podcast.mp3",
@@ -41,7 +41,7 @@ mod tests {
 
     #[test]
     fn test_parse_short_flags() {
-        let args = Args::try_parse_from(&[
+        let args = Args::try_parse_from([
             "scut",
             "-i",
             "audio.mp3",
@@ -63,22 +63,22 @@ mod tests {
     #[test]
     fn test_missing_required_args() {
         // Missing --end
-        let result = Args::try_parse_from(&["scut", "--input", "test.mp3", "--start", "1:00"]);
+        let result = Args::try_parse_from(["scut", "--input", "test.mp3", "--start", "1:00"]);
         assert!(result.is_err());
 
         // Missing --start
-        let result = Args::try_parse_from(&["scut", "--input", "test.mp3", "--end", "2:00"]);
+        let result = Args::try_parse_from(["scut", "--input", "test.mp3", "--end", "2:00"]);
         assert!(result.is_err());
 
         // Missing --input
-        let result = Args::try_parse_from(&["scut", "--start", "1:00", "--end", "2:00"]);
+        let result = Args::try_parse_from(["scut", "--start", "1:00", "--end", "2:00"]);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_parse_seconds_only_format() {
         let args =
-            Args::try_parse_from(&["scut", "-i", "test.mp3", "-s", "30", "-e", "120"]).unwrap();
+            Args::try_parse_from(["scut", "-i", "test.mp3", "-s", "30", "-e", "120"]).unwrap();
 
         assert_eq!(args.start, "30");
         assert_eq!(args.end, "120");
