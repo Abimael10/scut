@@ -8,13 +8,36 @@ Cut a section out of an MP3 without re-encoding it. scut parses and indexes MPEG
 
 No external audio tools are used at build time or run time.
 
-## Build
+## Installation
+
+Install the `scut` command from this checkout with Cargo:
+
+```bash
+cargo install --locked --path .
+```
+
+Cargo builds an optimized binary and installs it to `~/.cargo/bin/scut`. If `~/.cargo/bin` is not on your `PATH`, add it to your shell profile:
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+```
+
+Verify the installation:
+
+```bash
+scut --version
+```
+
+Run the same `cargo install` command again to update an existing installation, and `cargo uninstall scut` to remove it.
+
+If you prefer not to install anything, build and run the binary directly from the checkout:
 
 ```bash
 cargo build --release
+./target/release/scut --help
 ```
 
-The binary ends up at `target/release/scut`.
+The rest of this README uses `scut` as the installed command.
 
 ## Usage
 
