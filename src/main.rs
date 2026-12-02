@@ -7,7 +7,7 @@ mod cli;
 mod errors;
 mod time;
 
-use audio::{check_ffmpeg, generate_output_path, validate_input_file, AudioCutter};
+use audio::{check_ffmpeg, cut, generate_output_path, validate_input_file};
 use cli::Args;
 use errors::ScutError;
 use std::process;
@@ -47,8 +47,7 @@ fn run() -> Result<(), ScutError> {
         args.input, start_seconds, end_seconds
     );
 
-    let cutter = AudioCutter::new(&args.input, &output_path, start_seconds, end_seconds);
-    cutter.cut()?;
+    cut(&args.input, &output_path, start_seconds, end_seconds)?;
 
     println!("Success! Output saved to: {}", output_path);
 
