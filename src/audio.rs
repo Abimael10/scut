@@ -67,75 +67,36 @@ pub fn check_ffmpeg() -> Result<()> {
     }
 }
 
-/// Audio cutting struct - wraps ffmpeg for MP3 cutting
+/// Cuts an audio file with ffmpeg's stream copy mode.
 ///
-/// Uses ffmpeg's `-c copy` (stream copy) mode for:
-/// - Zero transcoding (preserves original quality)
-/// - Minimal CPU usage
-/// - Fast processing
-/// - Frame-accurate cuts
-pub struct AudioCutter {
-    pub input_path: String,
-    pub output_path: String,
-    pub start_seconds: u32,
-    pub end_seconds: u32,
-}
+/// `-ss` and `-to` follow `-i` so they use absolute timestamps.
+pub fn cut(input: &str, output: &str, start_seconds: u32, end_seconds: u32) -> Result<()> {
+    let result = Command::new("ffmpeg")
+        .arg("-y")
+        .arg("-i")
+        .arg(input)
+        .arg("-ss")
+        .arg(start_seconds.to_string())
+        .arg("-to")
+        .arg(end_seconds.to_string())
+        .arg("-c")
+        .arg("copy")
+        .arg(output)
+        .output()
+        .map_err(|e| {
+            ScutError::AudioProcessingFailed(format!(
+                "Failed to execute ffmpeg: {}. Run 'ffmpeg -version' to check installation.",
+                e
+            ))
+        })?;
 
-impl AudioCutter {
-    pub fn new(input_path: &str, output_path: &str, start_seconds: u32, end_seconds: u32) -> Self {
-        Self {
-            input_path: input_path.to_string(),
-            output_path: output_path.to_string(),
-            start_seconds,
-            end_seconds,
-        }
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        return Err(ScutError::AudioProcessingFailed(format!(
+            "ffmpeg failed: {}",
+            stderr
+        )));
     }
 
-    /// Executes the audio cut operation
-    ///
-    /// Command structure:
-    /// ffmpeg -y -i INPUT -ss START -to END -c copy OUTPUT
-    ///
-    /// Flags:
-    /// - `-y`: Overwrite output without prompting
-    /// - `-i INPUT`: Input file
-    /// - `-ss START`: Seek to start position (in seconds from file start)
-    /// - `-to END`: End position (in seconds from file start)
-    /// - `-c copy`: Stream copy (no re-encoding)
-    ///
-    /// Note: -ss and -to are used AFTER -i to maintain absolute timestamps
-    ///
-    /// # Returns
-    /// * `Ok(())` - If cut succeeds
-    /// * `Err(ScutError)` - If ffmpeg fails
-    pub fn cut(&self) -> Result<()> {
-        let output = Command::new("ffmpeg")
-            .arg("-y")
-            .arg("-i")
-            .arg(&self.input_path)
-            .arg("-ss")
-            .arg(self.start_seconds.to_string())
-            .arg("-to")
-            .arg(self.end_seconds.to_string())
-            .arg("-c")
-            .arg("copy")
-            .arg(&self.output_path)
-            .output()
-            .map_err(|e| {
-                ScutError::AudioProcessingFailed(format!(
-                    "Failed to execute ffmpeg: {}. Run 'ffmpeg -version' to check installation.",
-                    e
-                ))
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ScutError::AudioProcessingFailed(format!(
-                "ffmpeg failed: {}",
-                stderr
-            )));
-        }
-
-        Ok(())
-    }
+    Ok(())
 }
