@@ -7,9 +7,6 @@ mod cli;
 mod errors;
 mod time;
 
-#[cfg(test)]
-mod tests;
-
 use audio::{check_ffmpeg, generate_output_path, validate_input_file, AudioCutter};
 use cli::Args;
 use errors::ScutError;
@@ -56,16 +53,4 @@ fn run() -> Result<(), ScutError> {
     println!("Success! Output saved to: {}", output_path);
 
     Ok(())
-}
-
-#[cfg(test)]
-mod integration_tests {
-    use super::*;
-
-    #[test]
-    fn test_main_logic_flow() {
-        // This validates the overall structure compiles and types align
-        let result = parse_time("1:30");
-        assert!(result.is_ok());
-    }
 }

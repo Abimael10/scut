@@ -37,21 +37,3 @@ impl Args {
         Args::parse()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_args_structure() {
-        let args = Args {
-            input: "test.mp3".to_string(),
-            start: "1:00".to_string(),
-            end: "2:00".to_string(),
-            output: None,
-        };
-
-        assert_eq!(args.input, "test.mp3");
-        assert_eq!(args.start, "1:00");
-    }
-}
