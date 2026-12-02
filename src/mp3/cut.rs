@@ -3,6 +3,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use super::index::{AudioFrame, Mp3Index};
+use super::tags::{VbrHeader, ID3V1_LEN};
 use crate::{Error, Result};
 
 /// Summary of a completed cut.
@@ -18,8 +19,11 @@ pub struct CutResult {
 ///
 /// The first copied frame is the first audible frame whose start time is at or
 /// after `start_seconds`; the last copied frame is the one before the first
-/// frame whose start time is at or after `end_seconds`. See the crate docs for
-/// the exact half-open selection rule.
+/// frame whose start time is at or after `end_seconds`.
+///
+/// ID3v2 and ID3v1 tags are copied unchanged. A Xing or Info header is
+/// rewritten for the selected frames. The output is written directly to
+/// `output`.
 ///
 /// # Errors
 ///
@@ -45,7 +49,7 @@ pub fn cut(input: &Path, output: &Path, start_seconds: u32, end_seconds: u32) ->
     }
     let index = Mp3Index::build(input)?;
     let plan = CutPlan::build(&index, start_seconds, end_seconds)?;
-    write_frames(input, output, &plan)?;
+    write_output(input, output, &index, &plan)?;
     Ok(CutResult {
         duration_seconds: plan.samples as f64 / index.sample_rate as f64,
         frame_count: plan.frame_count,
@@ -56,6 +60,8 @@ pub fn cut(input: &Path, output: &Path, start_seconds: u32, end_seconds: u32) ->
 struct CutPlan {
     first_offset: u64,
     end_offset: u64,
+    frames_start: usize,
+    frames_end: usize,
     frame_count: usize,
     samples: u64,
 }
@@ -98,6 +104,8 @@ impl CutPlan {
         Ok(Self {
             first_offset: first_frame.offset,
             end_offset: last_frame.offset + u64::from(last_frame.len),
+            frames_start: first,
+            frames_end: end,
             frame_count: end - first,
             samples,
         })
@@ -135,12 +143,15 @@ fn seconds_to_samples(seconds: u32, sample_rate: u32) -> Result<u64> {
         })
 }
 
-fn write_frames(input: &Path, output: &Path, plan: &CutPlan) -> Result<()> {
+fn write_output(input: &Path, output: &Path, index: &Mp3Index, plan: &CutPlan) -> Result<()> {
     assert!(
-        plan.end_offset > plan.first_offset,
-        "plan has bytes to copy"
+        plan.frames_end > plan.frames_start,
+        "plan has frames to copy"
     );
-    let length = plan.end_offset - plan.first_offset;
+    assert!(
+        plan.end_offset <= index.audio_end(),
+        "plan stays inside the audio data"
+    );
     let file = File::open(input).map_err(|source| Error::Read {
         path: input.to_path_buf(),
         source,
@@ -151,14 +162,64 @@ fn write_frames(input: &Path, output: &Path, plan: &CutPlan) -> Result<()> {
         source,
     })?;
     let mut writer = BufWriter::with_capacity(64 * 1024, out);
+
+    copy_range(&mut reader, &mut writer, 0, index.id3v2_len, input, output)?;
+    if let Some(vbr) = index.vbr {
+        let selected = &index.frames[plan.frames_start..plan.frames_end];
+        let audio_bytes: u64 = selected.iter().map(|frame| u64::from(frame.len)).sum();
+        assert!(audio_bytes > 0, "selected audio has bytes");
+        let metadata = build_metadata_frame(index, vbr, selected, audio_bytes)?;
+        writer.write_all(&metadata).map_err(|source| Error::Write {
+            path: output.to_path_buf(),
+            source,
+        })?;
+    }
+    copy_range(
+        &mut reader,
+        &mut writer,
+        plan.first_offset,
+        plan.end_offset - plan.first_offset,
+        input,
+        output,
+    )?;
+    if index.id3v1 {
+        assert!(index.file_len >= ID3V1_LEN, "ID3v1 tag fits in the file");
+        copy_range(
+            &mut reader,
+            &mut writer,
+            index.file_len - ID3V1_LEN,
+            ID3V1_LEN,
+            input,
+            output,
+        )?;
+    }
+    writer.flush().map_err(|source| Error::Write {
+        path: output.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+fn copy_range(
+    reader: &mut BufReader<File>,
+    writer: &mut BufWriter<File>,
+    offset: u64,
+    length: u64,
+    input: &Path,
+    output: &Path,
+) -> Result<()> {
+    if length == 0 {
+        return Ok(());
+    }
+    assert!(length > 0, "copy length must be positive");
     reader
-        .seek(SeekFrom::Start(plan.first_offset))
+        .seek(SeekFrom::Start(offset))
         .map_err(|source| Error::Read {
             path: input.to_path_buf(),
             source,
         })?;
     let copied =
-        io::copy(&mut reader.take(length), &mut writer).map_err(|source| Error::Write {
+        io::copy(&mut reader.by_ref().take(length), writer).map_err(|source| Error::Write {
             path: output.to_path_buf(),
             source,
         })?;
@@ -167,11 +228,78 @@ fn write_frames(input: &Path, output: &Path, plan: &CutPlan) -> Result<()> {
             "copied {copied} bytes, expected {length}"
         )));
     }
-    writer.flush().map_err(|source| Error::Write {
-        path: output.to_path_buf(),
-        source,
-    })?;
     Ok(())
+}
+
+fn build_metadata_frame(
+    index: &Mp3Index,
+    vbr: VbrHeader,
+    selected: &[AudioFrame],
+    audio_bytes: u64,
+) -> Result<Vec<u8>> {
+    assert!(!selected.is_empty(), "metadata describes selected frames");
+    let mut header = index
+        .frames
+        .first()
+        .filter(|frame| frame.metadata)
+        .map(|frame| frame.header)
+        .ok_or_else(|| Error::Internal("VBR metadata frame is missing".to_string()))?;
+    header.has_crc = false;
+    let frame_count = u32::try_from(selected.len()).map_err(|_| {
+        Error::UnsupportedFormat("too many frames for a VBR metadata header".to_string())
+    })?;
+    let total_bytes = u64::from(header.frame_len)
+        .checked_add(audio_bytes)
+        .ok_or_else(|| Error::UnsupportedFormat("output size overflow".to_string()))?;
+    let byte_count = u32::try_from(total_bytes).map_err(|_| {
+        Error::UnsupportedFormat("output is too large for a VBR metadata header".to_string())
+    })?;
+    let toc = build_toc(selected, u64::from(header.frame_len), u64::from(byte_count));
+    let mut block = Vec::with_capacity(120);
+    block.extend_from_slice(vbr.kind.magic());
+    block.extend_from_slice(&0x000F_u32.to_be_bytes());
+    block.extend_from_slice(&frame_count.to_be_bytes());
+    block.extend_from_slice(&byte_count.to_be_bytes());
+    block.extend_from_slice(&toc);
+    block.extend_from_slice(&vbr.quality.unwrap_or(0).to_be_bytes());
+
+    let frame_len = header.frame_len as usize;
+    let mut frame = vec![0u8; frame_len];
+    frame[..4].copy_from_slice(&header.to_bytes());
+    let offset = 4 + header.side_info_len();
+    let end = offset + block.len();
+    if end > frame_len {
+        return Err(Error::UnsupportedFormat(
+            "the VBR metadata frame is too small for its header".to_string(),
+        ));
+    }
+    frame[offset..end].copy_from_slice(&block);
+    Ok(frame)
+}
+
+fn build_toc(selected: &[AudioFrame], metadata_len: u64, total_bytes: u64) -> [u8; 100] {
+    assert!(!selected.is_empty(), "seek table needs frames");
+    assert!(total_bytes > 0, "seek table needs bytes");
+    assert!(metadata_len > 0, "metadata frame has a length");
+    let count = selected.len() as u64;
+    let mut result = [0u8; 100];
+    let mut prefix = 0u64;
+    let mut cursor = 0usize;
+    for entry in 0..100_u64 {
+        if entry == 0 {
+            result[0] = 0;
+            continue;
+        }
+        let target = usize::try_from((entry * count / 100).min(count - 1)).unwrap_or(0);
+        while cursor < target {
+            prefix += u64::from(selected[cursor].len);
+            cursor += 1;
+        }
+        let offset = metadata_len.saturating_add(prefix);
+        let value = offset.saturating_mul(256) / total_bytes;
+        result[entry as usize] = value.min(255) as u8;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -241,5 +369,15 @@ mod tests {
         assert_eq!(seconds_to_samples(0, 44_100).unwrap(), 0);
         assert_eq!(seconds_to_samples(2, 44_100).unwrap(), 88_200);
         assert!(seconds_to_samples(u32::MAX, 48_000).is_ok());
+    }
+
+    #[test]
+    fn seek_table_starts_at_zero_and_increases() {
+        let selected = frames();
+        let total = 417 * 5;
+        let toc = build_toc(&selected, 417, total);
+        assert_eq!(toc[0], 0);
+        assert!(toc[99] > toc[1]);
+        assert!(toc.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 }

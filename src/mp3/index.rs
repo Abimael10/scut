@@ -3,7 +3,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::header::{FrameHeader, MAX_FRAME_LEN};
-use super::tags::{self, VbrHeaderKind};
+use super::tags::{self, VbrHeader};
 use crate::{Error, Result};
 
 const MIN_FRAME_LEN: u64 = 24;
@@ -23,7 +23,6 @@ pub struct Mp3Info {
 
 /// One MPEG Layer III frame in the input stream.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // Consumed by the cut planner in the next slice.
 pub(crate) struct AudioFrame {
     pub offset: u64,
     pub len: u32,
@@ -35,7 +34,6 @@ pub(crate) struct AudioFrame {
 
 /// A fully scanned MP3 stream.
 #[derive(Debug)]
-#[allow(dead_code)] // Consumed by the cut planner in the next slice.
 pub(crate) struct Mp3Index {
     pub file_len: u64,
     pub id3v2_len: u64,
@@ -43,7 +41,7 @@ pub(crate) struct Mp3Index {
     pub frames: Vec<AudioFrame>,
     pub sample_rate: u32,
     pub total_samples: u64,
-    pub vbr: Option<VbrHeaderKind>,
+    pub vbr: Option<VbrHeader>,
 }
 
 impl Mp3Index {
@@ -104,7 +102,6 @@ impl Mp3Index {
         self.total_samples as f64 / self.sample_rate as f64
     }
 
-    #[allow(dead_code)] // Consumed by the cut planner in the next slice.
     pub(crate) fn audio_end(&self) -> u64 {
         if self.id3v1 {
             self.file_len - tags::ID3V1_LEN
@@ -140,7 +137,7 @@ struct Scan<'a> {
     frames: Vec<AudioFrame>,
     sample_rate: Option<u32>,
     total_samples: u64,
-    vbr: Option<VbrHeaderKind>,
+    vbr: Option<VbrHeader>,
 }
 
 impl<'a> Scan<'a> {
