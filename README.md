@@ -1,90 +1,64 @@
 # scut
 
-A small command line tool for cutting MP3 files without re-encoding. It uses ffmpeg's stream copy mode, so the original audio quality is preserved and memory use stays constant even for large files.
+Cut a section out of an MP3 without re-encoding it. scut uses ffmpeg's stream copy mode, so it is quick and does not need much memory.
 
 ## Requirements
 
-- A recent stable Rust toolchain (tested with Rust 1.98)
-- ffmpeg on your `PATH` (tested with ffmpeg 8.0)
+- Rust 2021 edition
+- ffmpeg on your `PATH`
 
-Install ffmpeg with your package manager, for example:
+On Debian or Ubuntu:
 
 ```bash
-sudo apt install ffmpeg        # Ubuntu or Debian
-brew install ffmpeg            # macOS
-sudo pacman -S ffmpeg          # Arch Linux
+sudo apt install ffmpeg
 ```
 
-## Install
+On macOS use `brew install ffmpeg`, and on Arch use `sudo pacman -S ffmpeg`.
+
+## Build
 
 ```bash
 cargo build --release
-# The binary is target/release/scut
 ```
+
+The binary ends up at `target/release/scut`.
 
 ## Usage
 
 ```bash
-scut --input song.mp3 --start 1:23 --end 2:45
-scut -i song.mp3 -s 1:23 -e 2:45 -o intro.mp3
+scut -i input.mp3 -s 1:23 -e 2:45
+scut --input input.mp3 --start 1:23 --end 2:45 --output clip.mp3
 ```
 
-The short and long flags are equivalent:
+`-i/--input` is the source file, `-s/--start` and `-e/--end` are the cut points, and `-o/--output` is optional. Without `--output`, scut creates `<name>_cut_YYYYMMDD_HHMMSS.mp3` in the current directory.
 
-| Flag | Meaning |
-|---|---|
-| `-i`, `--input` | Input MP3 file |
-| `-s`, `--start` | Start time |
-| `-e`, `--end` | End time |
-| `-o`, `--output` | Output file (optional) |
-
-### Time formats
-
-Use `MM:SS` or `SS`. Leading zeros and surrounding spaces are fine. Seconds in `MM:SS` must be 0 to 59, and the start must be before the end.
+Times can be written as `MM:SS` or as a number of seconds. In `MM:SS`, the seconds part must be between 0 and 59. The start time must be before the end time. Leading zeros and spaces around the value are accepted.
 
 ```bash
-scut -i song.mp3 -s 0:30 -e 1:15
-scut -i song.mp3 -s 30 -e 75
+scut -i input.mp3 -s 0:30 -e 1:15
+scut -i input.mp3 -s 30 -e 75
 ```
 
-### Output name
-
-With `--output`, the path is used exactly as given. Without it, scut writes `<input stem>_cut_YYYYMMDD_HHMMSS.mp3` in the current directory, using local time.
-
-```bash
-scut -i song.mp3 -s 0 -e 30
-# song_cut_20261202_143022.mp3
-```
-
-Existing output files are overwritten without a prompt because ffmpeg runs with `-y`.
-
-### Cut accuracy
-
-scut runs:
+scut runs this command:
 
 ```text
 ffmpeg -y -i INPUT -ss START -to END -c copy OUTPUT
 ```
 
-`-c copy` avoids re-encoding. `-ss` and `-to` follow `-i` so they use absolute timestamps. Cuts land on MP3 frame boundaries, about 26 ms at 44.1 kHz, rather than exact samples.
+Because `-c copy` is used, the audio is not re-encoded. Cuts happen on MP3 frame boundaries (about 26 ms at 44.1 kHz), so they may not land exactly on the requested time. The input file is left unchanged, and an existing output file is overwritten.
 
-The original file is never modified.
-
-## Design
-
-The whole program is one `src/main.rs` file: argument parsing, time validation, output naming, and one ffmpeg call. Keeping it small is intentional. Tests run the real binary against a fake ffmpeg, so the command line contract is checked from the outside.
-
-## Testing
+## Tests
 
 ```bash
 cargo test
 ```
 
-The default suite uses a fake ffmpeg and needs no audio files. To also check a real ffmpeg cut, install ffmpeg and run:
+The tests use a fake ffmpeg by default. To run the test that cuts a real file, install ffmpeg and run:
 
 ```bash
 SCUT_REAL_FFMPEG=1 cargo test --test cli
 ```
+
 ## License
 
 MIT

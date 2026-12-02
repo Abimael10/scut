@@ -3,7 +3,7 @@ name = "scut"
 version = "0.1.0"
 edition = "2021"
 authors = ["Juan Abimael Santos Castillo"]
-description = "A fast, precise MP3 cutting tool for low-end hardware"
+description = "Cut MP3 files without re-encoding"
 license = "MIT"
 
 [dependencies]
