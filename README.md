@@ -6,7 +6,7 @@ Cut a section out of an MP3 without re-encoding it. scut parses and indexes MPEG
 
 - Rust 2021 edition
 
-ffmpeg is not needed to build or run scut.
+No external audio tools are used at build time or run time.
 
 ## Build
 
@@ -38,25 +38,27 @@ scut -i input.mp3 -s 30 -e 75
 
 scut reads MPEG Layer III frame headers, builds an index of frame positions and sample counts, and copies whole frames into the output. The first frame is the first one starting at or after `--start`; the range ends before the first frame starting at or after `--end`. Audio is never decoded or re-encoded.
 
-Cuts are frame-aligned, not sample-accurate. A frame is about 26 ms at 44.1 kHz, so the result can differ from the requested range by less than one frame. Because MP3 frames share a bit reservoir, a cut can also begin with a short transient.
+The output is written to a hidden temporary file in the destination directory and renamed into place only after the cut succeeds. An existing destination is replaced atomically; a failed cut leaves it unchanged and removes the temporary file.
 
-Supported input:
+scut refuses an output path that resolves to the input file, including relative aliases and symlinks. The input file is never modified.
+
+## Supported input
 
 - MPEG-1, MPEG-2, and MPEG-2.5 Layer III
 - Constant and variable bitrate
 - ID3v2 tags at the start and ID3v1 tags at the end, copied unchanged
 - Xing and Info headers, rewritten for the output
 
-Unsupported input is rejected with a clear error:
+## Limitations
 
-- MPEG Layer I and Layer II
-- Free-format bitrate
-- VBRI headers
-- Malformed, truncated, or inconsistent streams
-- ID3v2 tags at the end of the file
-- Tag editing, gapless trimming, and multiple output files
-
-The input file is left unchanged. An existing output file is replaced.
+- Cuts are frame-aligned, not sample-accurate. A frame is about 26 ms at 44.1 kHz, so the result can differ from the requested range by less than one frame.
+- Because MP3 frames share a bit reservoir, a cut can begin with a short transient.
+- Tags are treated as opaque bytes: they are copied, never edited or added. ID3v2 tags at the end of the file are not supported.
+- Xing and Info headers are rewritten for the selected range. VBRI headers are rejected rather than rewritten.
+- VBR streams are supported, but free-format bitrates are not.
+- MPEG Layer I and Layer II are not supported.
+- Malformed, truncated, or inconsistent streams are rejected.
+- There is no gapless trimming, decoding, re-encoding, batch mode, or multi-file output.
 
 ## Tests
 
@@ -64,7 +66,25 @@ The input file is left unchanged. An existing output file is replaced.
 cargo test
 ```
 
-Tests generate their own MP3 fixtures in Rust. They do not use ffmpeg, ffprobe, or any external audio tool.
+Tests generate their own MP3 fixtures in Rust. They do not use any external audio tool or committed audio file.
+
+## Performance
+
+The repeatable performance check generates a one-hour 44.1 kHz, 128 kbps CBR stream, indexes it, and cuts the full hour:
+
+```bash
+cargo test --release --test performance -- --ignored --nocapture
+```
+
+The budgets are 2 seconds to index, 5 seconds for the cut, and 128 MiB of peak memory. On the development Linux x86_64 machine, the measured values were about 0.70 s to index, 0.72 s for the cut, and 9.3 MiB peak memory.
+
+## Release facts
+
+- Dependencies: zero normal, development, and build dependencies.
+- Release binary: 437,360 bytes (about 0.42 MiB) on Linux x86_64 with the configured `strip`, thin LTO, and one codegen unit.
+- The binary runs `--help`, `--version`, and a native cut with an empty `PATH`.
+
+See [docs/release.md](docs/release.md) for the recorded gate results.
 
 ## License
 
