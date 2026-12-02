@@ -9,4 +9,4 @@ pub mod mp3;
 mod error;
 
 pub use error::{Error, Result};
-pub use mp3::{inspect, Mp3Info};
+pub use mp3::{cut, inspect, CutResult, Mp3Info};
