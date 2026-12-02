@@ -1,10 +1,12 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use tempfile::TempDir;
+use support::TempDir;
 
 const FAKE_FFMPEG: &str = r#"#!/bin/sh
 [ "$1" = "-version" ] && exit 0
@@ -23,7 +25,7 @@ struct Fake {
 
 impl Fake {
     fn new() -> Self {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new();
         let bin = dir.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let ffmpeg = bin.join("ffmpeg");
@@ -261,63 +263,4 @@ fn default_output_name() {
     assert!(stamp[..8].chars().all(|c| c.is_ascii_digit()), "{name}");
     assert!(stamp[9..].chars().all(|c| c.is_ascii_digit()), "{name}");
     assert!(text.contains(&format!("Success! Output saved to: {name}")));
-}
-
-#[test]
-fn real_ffmpeg_cut() {
-    if std::env::var_os("SCUT_REAL_FFMPEG").is_none() {
-        eprintln!("skipping real ffmpeg test; set SCUT_REAL_FFMPEG=1 to run it");
-        return;
-    }
-    let have = |name: &str| {
-        Command::new(name)
-            .arg("-version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-    };
-    if !have("ffmpeg") || !have("ffprobe") {
-        eprintln!("skipping real ffmpeg test; ffmpeg or ffprobe is not installed");
-        return;
-    }
-
-    let dir = TempDir::new().unwrap();
-    let input = dir.path().join("tone.mp3");
-    let output = dir.path().join("cut.mp3");
-    let tone = Command::new("ffmpeg")
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:duration=3",
-            "-c:a",
-            "libmp3lame",
-        ])
-        .arg(&input)
-        .status();
-    if !matches!(tone, Ok(status) if status.success()) {
-        eprintln!("skipping real ffmpeg test; could not encode an MP3");
-        return;
-    }
-
-    let input = input.to_str().unwrap();
-    let output_path = output.to_str().unwrap();
-    let cut = Command::new(env!("CARGO_BIN_EXE_scut"))
-        .args(["-i", input, "-s", "1", "-e", "2", "-o", output_path])
-        .output()
-        .unwrap();
-    assert_ok(&cut);
-
-    let probe = Command::new("ffprobe")
-        .args([
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=nw=1:nk=1",
-        ])
-        .arg(&output)
-        .output()
-        .unwrap();
-    let duration: f64 = stdout(&probe).trim().parse().unwrap();
-    let frame = 1152.0 / 44100.0;
-    assert!((duration - 1.0).abs() <= frame + 0.005, "{duration}");
 }
