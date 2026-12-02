@@ -375,6 +375,23 @@ fn default_output_name_is_utc_shaped_and_written_in_the_current_directory() {
 }
 
 #[test]
+fn output_aliasing_the_input_is_rejected() {
+    let fixture = Fixture::short("input.mp3");
+    let before = fs::read(&fixture.input).expect("read input");
+    let output = fixture
+        .command()
+        .arg("-i")
+        .arg(&fixture.input)
+        .args(["-s", "0", "-e", "1", "-o"])
+        .arg(&fixture.input)
+        .output()
+        .expect("run scut");
+    let text = assert_error(&output, 1, "resolves to the input");
+    assert!(text.contains("choose a different output path"));
+    assert_eq!(fs::read(&fixture.input).expect("read input"), before);
+}
+
+#[test]
 fn output_write_errors_are_reported() {
     let fixture = Fixture::short("input.mp3");
     let directory = fixture.output("folder.mp3");

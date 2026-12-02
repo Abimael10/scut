@@ -1,10 +1,15 @@
-use std::fs::File;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::index::{AudioFrame, Mp3Index};
 use super::tags::{VbrHeader, ID3V1_LEN};
 use crate::{Error, Result};
+
+/// Temporary filename attempts before giving up on a unique name.
+const TEMP_NAME_ATTEMPTS: u64 = 64;
 
 /// Summary of a completed cut.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -22,14 +27,19 @@ pub struct CutResult {
 /// frame whose start time is at or after `end_seconds`.
 ///
 /// ID3v2 and ID3v1 tags are copied unchanged. A Xing or Info header is
-/// rewritten for the selected frames. The output is written directly to
-/// `output`.
+/// rewritten for the selected frames. The output is written to a temporary
+/// file beside the destination and renamed into place only after the cut
+/// succeeds, so the destination is never left partially written.
+///
+/// An output path that resolves to the input file is rejected, including
+/// relative paths and symlinks.
 ///
 /// # Errors
 ///
 /// Returns [`Error::InvalidRange`] when the times are not usable for the input
-/// duration, and the parser errors from [`super::inspect`] for unsupported or
-/// malformed input.
+/// duration, [`Error::OutputConflict`] when the output resolves to the input,
+/// and the parser errors from [`super::inspect`] for unsupported or malformed
+/// input.
 ///
 /// # Examples
 ///
@@ -47,6 +57,7 @@ pub fn cut(input: &Path, output: &Path, start_seconds: u32, end_seconds: u32) ->
             start_seconds, end_seconds
         )));
     }
+    ensure_distinct_paths(input, output)?;
     let index = Mp3Index::build(input)?;
     let plan = CutPlan::build(&index, start_seconds, end_seconds)?;
     write_output(input, output, &index, &plan)?;
@@ -143,6 +154,52 @@ fn seconds_to_samples(seconds: u32, sample_rate: u32) -> Result<u64> {
         })
 }
 
+/// Rejects an output path that resolves to the input file.
+fn ensure_distinct_paths(input: &Path, output: &Path) -> Result<()> {
+    assert!(!input.as_os_str().is_empty(), "input path is not empty");
+    assert!(!output.as_os_str().is_empty(), "output path is not empty");
+    let resolved_input = fs::canonicalize(input).map_err(|source| Error::Read {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    let resolved_output = resolve_output_target(output)?;
+    if resolved_input == resolved_output {
+        return Err(Error::OutputConflict(format!(
+            "Output path '{}' resolves to the input file '{}'; choose a different output path",
+            output.display(),
+            input.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves an output path, including a not-yet-existing final component.
+fn resolve_output_target(path: &Path) -> Result<PathBuf> {
+    assert!(!path.as_os_str().is_empty(), "output path is not empty");
+    match fs::canonicalize(path) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let file_name = path.file_name().ok_or_else(|| Error::Write {
+                path: path.to_path_buf(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name"),
+            })?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let resolved_parent = fs::canonicalize(parent).map_err(|source| Error::Write {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            Ok(resolved_parent.join(file_name))
+        }
+        Err(source) => Err(Error::Write {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 fn write_output(input: &Path, output: &Path, index: &Mp3Index, plan: &CutPlan) -> Result<()> {
     assert!(
         plan.frames_end > plan.frames_start,
@@ -157,26 +214,32 @@ fn write_output(input: &Path, output: &Path, index: &Mp3Index, plan: &CutPlan) -
         source,
     })?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let out = File::create(output).map_err(|source| Error::Write {
-        path: output.to_path_buf(),
-        source,
-    })?;
-    let mut writer = BufWriter::with_capacity(64 * 1024, out);
+    let mut destination = TempOutput::create(output)?;
 
-    copy_range(&mut reader, &mut writer, 0, index.id3v2_len, input, output)?;
+    copy_range(
+        &mut reader,
+        destination.writer(),
+        0,
+        index.id3v2_len,
+        input,
+        output,
+    )?;
     if let Some(vbr) = index.vbr {
         let selected = &index.frames[plan.frames_start..plan.frames_end];
         let audio_bytes: u64 = selected.iter().map(|frame| u64::from(frame.len)).sum();
         assert!(audio_bytes > 0, "selected audio has bytes");
         let metadata = build_metadata_frame(index, vbr, selected, audio_bytes)?;
-        writer.write_all(&metadata).map_err(|source| Error::Write {
-            path: output.to_path_buf(),
-            source,
-        })?;
+        destination
+            .writer()
+            .write_all(&metadata)
+            .map_err(|source| Error::Write {
+                path: output.to_path_buf(),
+                source,
+            })?;
     }
     copy_range(
         &mut reader,
-        &mut writer,
+        destination.writer(),
         plan.first_offset,
         plan.end_offset - plan.first_offset,
         input,
@@ -186,18 +249,108 @@ fn write_output(input: &Path, output: &Path, index: &Mp3Index, plan: &CutPlan) -
         assert!(index.file_len >= ID3V1_LEN, "ID3v1 tag fits in the file");
         copy_range(
             &mut reader,
-            &mut writer,
+            destination.writer(),
             index.file_len - ID3V1_LEN,
             ID3V1_LEN,
             input,
             output,
         )?;
     }
-    writer.flush().map_err(|source| Error::Write {
-        path: output.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+    destination.commit(output)
+}
+
+/// A same-directory temporary file that replaces its destination on commit.
+struct TempOutput {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    committed: bool,
+}
+
+impl TempOutput {
+    fn create(output: &Path) -> Result<Self> {
+        assert!(!output.as_os_str().is_empty(), "output path is not empty");
+        let file_name = output.file_name().ok_or_else(|| Error::Write {
+            path: output.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name"),
+        })?;
+        let parent = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for attempt in 0..TEMP_NAME_ATTEMPTS {
+            let path = parent.join(temp_file_name(file_name, attempt));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        writer: Some(BufWriter::with_capacity(64 * 1024, file)),
+                        committed: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(Error::Write {
+                        path: output.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+        Err(Error::Write {
+            path: output.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a unique temporary output file",
+            ),
+        })
+    }
+
+    fn writer(&mut self) -> &mut BufWriter<File> {
+        self.writer
+            .as_mut()
+            .expect("temporary writer is available until commit")
+    }
+
+    fn commit(mut self, output: &Path) -> Result<()> {
+        assert!(self.writer.is_some(), "commit happens once");
+        let mut writer = self.writer.take().expect("checked above");
+        writer.flush().map_err(|source| Error::Write {
+            path: output.to_path_buf(),
+            source,
+        })?;
+        drop(writer);
+        fs::rename(&self.path, output).map_err(|source| Error::Write {
+            path: output.to_path_buf(),
+            source,
+        })?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempOutput {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        drop(self.writer.take());
+        // Best-effort cleanup; a failed cut never touches the destination.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn temp_file_name(file_name: &OsStr, attempt: u64) -> OsString {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut name = OsString::from(".");
+    name.push(file_name);
+    name.push(format!(
+        ".scut-{}-{nanos}-{attempt}.tmp",
+        std::process::id()
+    ));
+    name
 }
 
 fn copy_range(
