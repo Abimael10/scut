@@ -178,6 +178,51 @@ impl FrameHeader {
         }
     }
 
+    /// Re-encodes this header into its four-byte form.
+    ///
+    /// The result round-trips through [`FrameHeader::parse`] for every header
+    /// produced by this parser.
+    pub fn to_bytes(self) -> [u8; 4] {
+        let version_bits = match self.version {
+            MpegVersion::V1 => 0b11,
+            MpegVersion::V2 => 0b10,
+            MpegVersion::V25 => 0b00,
+        };
+        let bitrate_index = self
+            .version
+            .bitrates()
+            .iter()
+            .position(|value| *value == self.bitrate_kbps)
+            .map(|index| index as u32 + 1)
+            .expect("a parsed header has a valid bitrate");
+        let rate_index = self
+            .version
+            .sample_rates()
+            .iter()
+            .position(|value| *value == self.sample_rate)
+            .map(|index| index as u32)
+            .expect("a parsed header has a valid sample rate");
+        let mode_bits = match self.channel_mode {
+            ChannelMode::Stereo => 0b00,
+            ChannelMode::JointStereo => 0b01,
+            ChannelMode::DualChannel => 0b10,
+            ChannelMode::Mono => 0b11,
+        };
+        let mut word = 0xFFE0_0000;
+        word |= version_bits << 19;
+        word |= 0b01 << 17;
+        if !self.has_crc {
+            word |= 1 << 16;
+        }
+        word |= bitrate_index << 12;
+        word |= rate_index << 10;
+        if self.padding {
+            word |= 1 << 9;
+        }
+        word |= mode_bits << 6;
+        word.to_be_bytes()
+    }
+
     fn check_layer(bits: u32) -> Result<()> {
         match bits {
             0b01 => Ok(()),
@@ -265,6 +310,25 @@ mod tests {
         let header = FrameHeader::parse(&word.to_be_bytes()).expect("valid header");
         assert!(header.has_crc);
         assert_eq!(header.side_info_len(), 32);
+    }
+
+    #[test]
+    fn headers_round_trip_through_bytes() {
+        for (bits, _version) in [
+            (0b11, MpegVersion::V1),
+            (0b10, MpegVersion::V2),
+            (0, MpegVersion::V25),
+        ] {
+            for rate_index in 0..3 {
+                for bitrate_index in 1..=14 {
+                    for mono in [false, true] {
+                        let bytes = raw(bits, bitrate_index, rate_index, mono);
+                        let header = FrameHeader::parse(&bytes).expect("valid header");
+                        assert_eq!(header.to_bytes(), bytes);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
