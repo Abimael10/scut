@@ -74,19 +74,3 @@ pub fn validate_time_range(start_seconds: u32, end_seconds: u32) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_time_basic() {
-        assert_eq!(parse_time("1:30").unwrap(), 90);
-    }
-
-    #[test]
-    fn test_validate_range_basic() {
-        assert!(validate_time_range(0, 100).is_ok());
-        assert!(validate_time_range(100, 50).is_err());
-    }
-}

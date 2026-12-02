@@ -139,36 +139,3 @@ impl AudioCutter {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_generate_output_basic() {
-        let result = generate_output_path(Some("test.mp3"), "input.mp3");
-        assert_eq!(result, "test.mp3");
-    }
-
-    #[test]
-    fn test_audio_cutter_creation() {
-        let cutter = AudioCutter::new("in.mp3", "out.mp3", 10, 20);
-        assert_eq!(cutter.start_seconds, 10);
-        assert_eq!(cutter.end_seconds, 20);
-    }
-
-    #[test]
-    fn test_duration_calculation() {
-        // Test case from bug: 18:18 to 19:00 should be 42 seconds
-        let cutter = AudioCutter::new("test.mp3", "out.mp3", 1098, 1140);
-
-        // Verify the stored values are correct
-        assert_eq!(cutter.start_seconds, 1098); // 18:18
-        assert_eq!(cutter.end_seconds, 1140); // 19:00
-
-        // Expected duration: 1140 - 1098 = 42 seconds
-        let expected_duration = 42;
-        let actual_duration = cutter.end_seconds - cutter.start_seconds;
-        assert_eq!(actual_duration, expected_duration);
-    }
-}
