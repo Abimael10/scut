@@ -4,6 +4,7 @@
 //! cuts by copying whole frames. It never decodes audio and never invokes an
 //! external program.
 
+pub mod cli;
 pub mod mp3;
 
 mod error;
