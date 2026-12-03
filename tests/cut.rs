@@ -33,32 +33,36 @@ fn temporary_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn cut_keeps_whole_frames_byte_for_byte() {
+fn cuts_keep_whole_frames_and_frame_derived_duration() {
     let dir = TempDir::new();
-    let (input, bytes) = fixture(&dir, 100);
+    let (input, bytes) = fixture(&dir, 200);
+
     let out = output(&dir, "cut.mp3");
     let result = cut(&input, &out, 1, 2).expect("valid cut");
     assert_eq!(result.frame_count, 38);
     assert!((result.duration_seconds - 38.0 * FRAME_SAMPLES / 44_100.0).abs() < 1e-9);
-    let actual = fs::read(&out).expect("read output");
-    let expected = &bytes[39 * FRAME_LEN..77 * FRAME_LEN];
-    assert_eq!(actual.len(), expected.len());
-    assert_eq!(actual, expected);
-}
+    assert_eq!(
+        fs::read(&out).expect("read output"),
+        &bytes[39 * FRAME_LEN..77 * FRAME_LEN]
+    );
 
-#[test]
-fn output_duration_differs_from_the_request_by_less_than_a_frame() {
-    let dir = TempDir::new();
-    let (input, _) = fixture(&dir, 200);
-    let out = output(&dir, "cut.mp3");
-    let result = cut(&input, &out, 1, 3).expect("valid cut");
+    let two_seconds = output(&dir, "two-seconds.mp3");
+    let result = cut(&input, &two_seconds, 1, 3).expect("valid cut");
     assert!((result.duration_seconds - 2.0).abs() < FRAME_SAMPLES / 44_100.0);
+
+    let from_zero = output(&dir, "from-zero.mp3");
+    let result = cut(&input, &from_zero, 0, 1).expect("valid cut");
+    assert_eq!(result.frame_count, 39);
+    assert_eq!(
+        fs::read(&from_zero).expect("read output"),
+        &bytes[..39 * FRAME_LEN]
+    );
 }
 
 #[test]
-fn repeated_cuts_are_byte_identical() {
+fn repeated_cuts_are_deterministic_and_read_only() {
     let dir = TempDir::new();
-    let (input, _) = fixture(&dir, 100);
+    let (input, before) = fixture(&dir, 100);
     let first = output(&dir, "first.mp3");
     let second = output(&dir, "second.mp3");
     cut(&input, &first, 0, 1).expect("first cut");
@@ -67,27 +71,7 @@ fn repeated_cuts_are_byte_identical() {
         fs::read(&first).expect("read first"),
         fs::read(&second).expect("read second")
     );
-}
-
-#[test]
-fn cutting_does_not_modify_the_input() {
-    let dir = TempDir::new();
-    let (input, before) = fixture(&dir, 50);
-    cut(&input, &output(&dir, "cut.mp3"), 0, 1).expect("valid cut");
     assert_eq!(fs::read(&input).expect("read input"), before);
-}
-
-#[test]
-fn zero_start_includes_the_first_frame() {
-    let dir = TempDir::new();
-    let (input, bytes) = fixture(&dir, 100);
-    let out = output(&dir, "cut.mp3");
-    let result = cut(&input, &out, 0, 1).expect("valid cut");
-    assert_eq!(result.frame_count, 39);
-    assert_eq!(
-        fs::read(&out).expect("read output"),
-        &bytes[..39 * FRAME_LEN]
-    );
 }
 
 #[test]
@@ -114,12 +98,19 @@ fn ranges_outside_the_audio_are_rejected() {
 }
 
 #[test]
-fn an_existing_output_is_replaced_only_by_a_successful_cut() {
+fn output_replacement_is_atomic_and_leaves_no_temp_files() {
     let dir = TempDir::new();
     let (input, bytes) = fixture(&dir, 100);
     let out = output(&dir, "cut.mp3");
-    fs::write(&out, b"old output").expect("write old output");
 
+    cut(&input, &out, 0, 1).expect("new output is allowed");
+    assert_eq!(
+        fs::read(&out).expect("read output"),
+        &bytes[..39 * FRAME_LEN]
+    );
+    assert!(temporary_files(dir.path()).is_empty());
+
+    fs::write(&out, b"old output").expect("write old output");
     cut(&input, &out, 0, 1).expect("valid cut");
     assert_eq!(
         fs::read(&out).expect("read output"),
@@ -131,10 +122,17 @@ fn an_existing_output_is_replaced_only_by_a_successful_cut() {
     assert!(matches!(error, Error::InvalidRange(_)));
     assert_eq!(fs::read(&out).expect("read output"), b"keep me");
     assert!(temporary_files(dir.path()).is_empty());
+
+    let folder = output(&dir, "folder.mp3");
+    fs::create_dir(&folder).expect("create output directory");
+    let error = cut(&input, &folder, 0, 1).expect_err("rename over directory fails");
+    assert!(matches!(error, Error::Write { .. }));
+    assert!(folder.is_dir());
+    assert!(temporary_files(dir.path()).is_empty());
 }
 
 #[test]
-fn output_that_resolves_to_the_input_is_rejected() {
+fn output_aliases_of_the_input_are_rejected() {
     let dir = TempDir::new();
     let (input, before) = fixture(&dir, 20);
 
@@ -148,53 +146,41 @@ fn output_that_resolves_to_the_input_is_rejected() {
     let error = cut(&input, &alias, 0, 1).expect_err("relative alias");
     assert!(matches!(error, Error::OutputConflict(_)));
     assert_eq!(fs::read(&input).expect("read input"), before);
-}
 
-#[cfg(unix)]
-#[test]
-fn symlink_aliases_are_rejected() {
-    use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
 
-    let dir = TempDir::new();
-    let (input, before) = fixture(&dir, 20);
+        let link = dir.path().join("link.mp3");
+        symlink(&input, &link).expect("create output symlink");
+        let error = cut(&input, &link, 0, 1).expect_err("output symlink");
+        assert!(matches!(error, Error::OutputConflict(_)));
+        assert_eq!(fs::read(&input).expect("read input"), before);
 
-    let link = dir.path().join("link.mp3");
-    symlink(&input, &link).expect("create output symlink");
-    let error = cut(&input, &link, 0, 1).expect_err("output symlink");
-    assert!(matches!(error, Error::OutputConflict(_)));
-    assert_eq!(fs::read(&input).expect("read input"), before);
-
-    let input_link = dir.path().join("input-link.mp3");
-    symlink(&input, &input_link).expect("create input symlink");
-    let error = cut(&input_link, &input, 0, 1).expect_err("input symlink");
-    assert!(matches!(error, Error::OutputConflict(_)));
-    assert_eq!(fs::read(&input).expect("read input"), before);
+        let input_link = dir.path().join("input-link.mp3");
+        symlink(&input, &input_link).expect("create input symlink");
+        let error = cut(&input_link, &input, 0, 1).expect_err("input symlink");
+        assert!(matches!(error, Error::OutputConflict(_)));
+        assert_eq!(fs::read(&input).expect("read input"), before);
+    }
 }
 
 #[test]
-fn a_new_output_path_is_allowed() {
+fn path_errors_are_reported() {
     let dir = TempDir::new();
-    let (input, bytes) = fixture(&dir, 50);
-    let out = output(&dir, "new.mp3");
-    cut(&input, &out, 0, 1).expect("valid cut");
-    assert_eq!(
-        fs::read(&out).expect("read output"),
-        &bytes[..39 * FRAME_LEN]
-    );
-    assert!(temporary_files(dir.path()).is_empty());
-}
+    let (input, _) = fixture(&dir, 10);
+    let out = output(&dir, "cut.mp3");
+    assert!(matches!(
+        cut(Path::new(""), &out, 0, 1),
+        Err(Error::Read { .. })
+    ));
+    assert!(matches!(
+        cut(&input, Path::new(""), 0, 1),
+        Err(Error::Write { .. })
+    ));
 
-#[test]
-fn a_commit_failure_leaves_no_temporary_file() {
-    let dir = TempDir::new();
-    let (input, _) = fixture(&dir, 50);
-    let out = output(&dir, "folder.mp3");
-    fs::create_dir(&out).expect("create output directory");
-
-    let error = cut(&input, &out, 0, 1).expect_err("rename over directory fails");
-    assert!(matches!(error, Error::Write { .. }));
-    assert!(out.is_dir());
-    assert!(temporary_files(dir.path()).is_empty());
+    let missing = dir.path().join("missing.mp3");
+    assert!(matches!(cut(&missing, &out, 0, 1), Err(Error::Read { .. })));
 }
 
 #[test]
@@ -219,29 +205,4 @@ fn scan_handles_buffer_boundaries_and_a_trailing_metadata_frame() {
     let expected = &audio[39 * FRAME_LEN..77 * FRAME_LEN];
     let actual = fs::read(&out).expect("read output");
     assert_eq!(&actual[actual.len() - expected.len()..], expected);
-}
-
-#[test]
-fn empty_paths_are_errors() {
-    let dir = TempDir::new();
-    let (input, _) = fixture(&dir, 10);
-    let out = output(&dir, "cut.mp3");
-    assert!(matches!(
-        cut(Path::new(""), &out, 0, 1),
-        Err(Error::Read { .. })
-    ));
-    assert!(matches!(
-        cut(&input, Path::new(""), 0, 1),
-        Err(Error::Write { .. })
-    ));
-}
-
-#[test]
-fn missing_input_is_a_read_error() {
-    let dir = TempDir::new();
-    let missing = dir.path().join("missing.mp3");
-    assert!(matches!(
-        cut(&missing, &output(&dir, "cut.mp3"), 0, 1),
-        Err(Error::Read { .. })
-    ));
 }

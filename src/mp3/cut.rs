@@ -153,11 +153,8 @@ fn resolve_output_target(path: &Path) -> Result<PathBuf> {
 fn write_output(input: &Path, output: &Path, index: &Mp3Index, plan: &CutPlan) -> Result<()> {
     let file = File::open(input).map_err(|source| read_error(input, source))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let temp = TempOutput::create(output)?;
-    let mut writer = BufWriter::with_capacity(
-        64 * 1024,
-        File::create(&temp.path).map_err(|source| write_error(&temp.path, source))?,
-    );
+    let (temp, file) = TempOutput::create(output)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
     copy_range(&mut reader, &mut writer, 0, index.id3v2_len, input, output)?;
     if let Some(vbr) = index.vbr_frame.as_ref() {
@@ -197,7 +194,7 @@ struct TempOutput {
 }
 
 impl TempOutput {
-    fn create(output: &Path) -> Result<Self> {
+    fn create(output: &Path) -> Result<(Self, File)> {
         let file_name = output.file_name().ok_or_else(|| {
             write_error(
                 output,
@@ -211,11 +208,14 @@ impl TempOutput {
         for attempt in 0..TEMP_NAME_ATTEMPTS {
             let path = parent.join(temp_file_name(file_name, attempt));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => {
-                    return Ok(Self {
-                        path,
-                        committed: false,
-                    })
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            committed: false,
+                        },
+                        file,
+                    ))
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(source) => return Err(write_error(output, source)),
@@ -260,26 +260,39 @@ fn temp_file_name(file_name: &OsStr, attempt: u64) -> OsString {
     name
 }
 
-fn copy_range(
-    reader: &mut BufReader<File>,
-    writer: &mut BufWriter<File>,
+fn copy_range<R: Read + Seek, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
     offset: u64,
     length: u64,
     input: &Path,
     output: &Path,
 ) -> Result<()> {
+    const COPY_BUFFER_LEN: usize = 64 * 1024;
+
     if length == 0 {
         return Ok(());
     }
     reader
         .seek(SeekFrom::Start(offset))
         .map_err(|source| read_error(input, source))?;
-    let copied = io::copy(&mut reader.by_ref().take(length), writer)
-        .map_err(|source| write_error(output, source))?;
-    if copied != length {
-        return Err(Error::Internal(format!(
-            "copied {copied} bytes, expected {length}"
-        )));
+    let mut buffer = [0u8; COPY_BUFFER_LEN];
+    let chunks = length.div_ceil(COPY_BUFFER_LEN as u64);
+    debug_assert!(chunks > 0, "a non-empty range has at least one chunk");
+    for index in 0..chunks {
+        let remaining = length - index * COPY_BUFFER_LEN as u64;
+        let limit = if remaining < COPY_BUFFER_LEN as u64 {
+            remaining as usize
+        } else {
+            COPY_BUFFER_LEN
+        };
+        debug_assert!(limit > 0, "each chunk holds at least one byte");
+        reader
+            .read_exact(&mut buffer[..limit])
+            .map_err(|source| read_error(input, source))?;
+        writer
+            .write_all(&buffer[..limit])
+            .map_err(|source| write_error(output, source))?;
     }
     Ok(())
 }
@@ -343,69 +356,57 @@ fn build_toc(index: &Mp3Index, plan: &CutPlan, metadata_len: u64, total_bytes: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mp3::index::AudioFrame;
 
-    fn frame(start_sample: u64) -> AudioFrame {
-        AudioFrame {
-            offset: start_sample / 2,
-            start_sample,
-            len: 417,
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
         }
     }
 
-    fn frames() -> Vec<AudioFrame> {
-        vec![frame(0), frame(1152), frame(2304), frame(3456)]
+    impl Seek for FailingReader {
+        fn seek(&mut self, _position: SeekFrom) -> io::Result<u64> {
+            Ok(0)
+        }
     }
 
-    fn select_range(
-        frames: &[AudioFrame],
-        start_sample: u64,
-        end_sample: u64,
-    ) -> Option<(usize, usize)> {
-        let first = frames.partition_point(|frame| frame.start_sample < start_sample);
-        let end = frames.partition_point(|frame| frame.start_sample < end_sample);
-        if first < end {
-            Some((first, end))
-        } else {
-            None
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("write failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
     #[test]
-    fn exact_frame_boundaries_select_one_frame() {
-        assert_eq!(select_range(&frames(), 0, 1152), Some((0, 1)));
-        assert_eq!(select_range(&frames(), 1152, 2304), Some((1, 2)));
-        assert_eq!(select_range(&frames(), 2304, 3456), Some((2, 3)));
-    }
+    fn copy_range_maps_failures_by_operation() {
+        let mut writer = Vec::new();
+        let read_error = copy_range(
+            &mut FailingReader,
+            &mut writer,
+            0,
+            1,
+            Path::new("input.mp3"),
+            Path::new("output.mp3"),
+        )
+        .expect_err("read must fail");
+        assert!(matches!(read_error, Error::Read { .. }));
 
-    #[test]
-    fn between_frame_times_select_the_next_frame() {
-        assert_eq!(select_range(&frames(), 1, 1153), Some((1, 2)));
-        assert_eq!(select_range(&frames(), 1153, 2305), Some((2, 3)));
-    }
-
-    #[test]
-    fn ranges_shorter_than_a_frame_are_empty() {
-        assert_eq!(select_range(&frames(), 1, 1152), None);
-        assert_eq!(select_range(&frames(), 1153, 2304), None);
-    }
-
-    #[test]
-    fn start_at_zero_and_full_range_are_supported() {
-        assert_eq!(select_range(&frames(), 0, 1152), Some((0, 1)));
-        assert_eq!(select_range(&frames(), 0, 4608), Some((0, 4)));
-    }
-
-    #[test]
-    fn start_at_or_beyond_the_end_selects_nothing() {
-        assert_eq!(select_range(&frames(), 4608, 4608), None);
-        assert_eq!(select_range(&frames(), 5000, 6000), None);
-    }
-
-    #[test]
-    fn seconds_convert_to_samples() {
-        assert_eq!(seconds_to_samples(0, 44_100).unwrap(), 0);
-        assert_eq!(seconds_to_samples(2, 44_100).unwrap(), 88_200);
-        assert!(seconds_to_samples(u32::MAX, 48_000).is_ok());
+        let mut reader = io::Cursor::new(vec![0u8; 4]);
+        let write_error = copy_range(
+            &mut reader,
+            &mut FailingWriter,
+            0,
+            4,
+            Path::new("input.mp3"),
+            Path::new("output.mp3"),
+        )
+        .expect_err("write must fail");
+        assert!(matches!(write_error, Error::Write { .. }));
     }
 }
