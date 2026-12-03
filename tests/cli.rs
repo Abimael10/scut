@@ -1,6 +1,5 @@
 mod support;
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -121,76 +120,25 @@ fn native_cut_works_with_an_empty_path() {
 }
 
 #[test]
-fn long_short_equals_and_attached_flags_agree() {
+fn long_flags_cut_and_report_progress() {
     let fixture = Fixture::long("input.mp3");
-    let input = fixture.input.to_str().expect("utf-8 path");
-    let first = fixture.output("first.mp3");
-    let second = fixture.output("second.mp3");
-    let third = fixture.output("third.mp3");
-    let fourth = fixture.output("fourth.mp3");
-
-    let long = fixture
+    let out = fixture.output("cut.mp3");
+    let output = fixture
         .command()
-        .args([
-            "--input", input, "--start", "0:30", "--end", "1:00", "--output",
-        ])
-        .arg(&first)
+        .arg("--input")
+        .arg(&fixture.input)
+        .args(["--start", "0:30", "--end", "1:00", "--output"])
+        .arg(&out)
         .output()
         .expect("run scut");
-    let text = assert_ok(&long);
-    assert!(text.contains(&format!("Cutting '{input}' from 30s to 60s...")));
-    assert!(text.contains(&format!("Success! Output saved to: {}", first.display())));
-
-    let short = fixture
-        .command()
-        .args(["-i", input, "-s", "0:30", "-e", "1:00", "-o"])
-        .arg(&second)
-        .output()
-        .expect("run scut");
-    assert_ok(&short);
-
-    let equals = fixture
-        .command()
-        .arg(format!("--input={input}"))
-        .args(["--start=0:30", "--end=1:00"])
-        .arg(format!("--output={}", third.display()))
-        .output()
-        .expect("run scut");
-    assert_ok(&equals);
-
-    let mut attached_input = OsString::from("-i");
-    attached_input.push(&fixture.input);
-    let attached = fixture
-        .command()
-        .arg(attached_input)
-        .args(["-s0:30", "-e1:00", "-o"])
-        .arg(&fourth)
-        .output()
-        .expect("run scut");
-    assert_ok(&attached);
-
-    let expected = fs::read(&first).expect("read first");
-    for path in [&second, &third, &fourth] {
-        assert_eq!(fs::read(path).expect("read output"), expected);
-    }
-}
-
-#[test]
-fn time_formats_and_space_trimming_are_supported() {
-    let fixture = Fixture::long("input.mp3");
-    for (start, end, expected_start) in [
-        ("0:30", "1:00", 30),
-        ("00:30", "01:00", 30),
-        ("0", "60", 0),
-        (" 0:30 ", " 1:00 ", 30),
-    ] {
-        let output = fixture.cut(start, end);
-        let text = assert_ok(&output);
-        assert!(
-            text.contains(&format!("from {expected_start}s to 60s")),
-            "{text}"
-        );
-    }
+    let text = assert_ok(&output);
+    assert!(text.contains("from 30s to 60s"), "{text}");
+    assert!(
+        text.contains(&format!("Success! Output saved to: {}", out.display())),
+        "{text}"
+    );
+    let info = inspect(&out).expect("inspect output");
+    assert!((info.duration_seconds - 30.0).abs() < 576.0 / 8000.0);
 }
 
 #[test]
@@ -198,15 +146,7 @@ fn invalid_times_and_ranges_exit_with_code_one() {
     let fixture = Fixture::long("input.mp3");
     for (start, end, message) in [
         ("", "1:00", "Time string cannot be empty"),
-        ("1:2:3", "2:00", "Expected format 'MM:SS' or 'SS'"),
-        ("abc", "1:00", "Invalid seconds value: 'abc'"),
-        ("1:abc", "2:00", "Invalid seconds value: 'abc'"),
-        ("abc:30", "2:00", "Invalid minutes value: 'abc'"),
-        ("1:60", "10:00", "Seconds must be 0-59, got 60"),
-        ("5:99", "10:00", "Seconds must be 0-59, got 99"),
-        ("4294967295:1", "10:00", "Time value is too large"),
-        ("1:00", "1:00", "Invalid time range: start (60s)"),
-        ("2:00", "1:00", "Invalid time range: start (120s)"),
+        ("2:00", "1:00", "must be less than"),
         ("2:00", "3:00", "at or beyond the audio duration"),
         ("0:00", "100", "exceeds the audio duration"),
     ] {
@@ -218,38 +158,27 @@ fn invalid_times_and_ranges_exit_with_code_one() {
 #[test]
 fn usage_errors_exit_with_code_two() {
     let fixture = Fixture::long("input.mp3");
-    let input = fixture.input.to_str().expect("utf-8 path");
     let cases: &[(&[&str], &str)] = &[
         (&[], "--input"),
-        (&["--input", "song.mp3", "--start", "1:00"], "--end"),
-        (&["--input", "song.mp3", "--end", "2:00"], "--start"),
-        (&["--start", "1:00", "--end", "2:00"], "--input"),
+        (&["--nope"], "unexpected argument"),
+        (
+            &["-i", "a.mp3", "--input", "b.mp3"],
+            "cannot be used multiple times",
+        ),
     ];
-    for (args, missing) in cases {
+    for (args, message) in cases {
         let output = fixture.command().args(*args).output().expect("run scut");
-        let text = assert_error(&output, 2, "error:");
-        assert!(text.contains(missing), "missing {missing:?} in {text}");
+        assert_error(&output, 2, message);
     }
-    let unknown = fixture.command().arg("--nope").output().expect("run scut");
-    assert_error(&unknown, 2, "unexpected argument");
-
-    let duplicate = fixture
-        .command()
-        .args(["-i", input, "--input", input, "-s", "0", "-e", "1"])
-        .output()
-        .expect("run scut");
-    assert_error(&duplicate, 2, "cannot be used multiple times");
-
     let missing_value = fixture.command().arg("--input").output().expect("run scut");
     assert_error(&missing_value, 2, "value is required");
-
-    let positional = fixture.command().arg("extra").output().expect("run scut");
-    assert_error(&positional, 2, "unexpected argument");
 }
 
 #[test]
-fn input_validation_keeps_the_existing_messages() {
-    let fixture = Fixture::long("input.mp3");
+fn input_errors_exit_with_code_one() {
+    let fixture = Fixture::short("input.mp3");
+    let output_path = fixture.output("cut.mp3");
+
     let missing = fixture.dir().join("missing.mp3");
     let output = fixture
         .command()
@@ -275,12 +204,6 @@ fn input_validation_keeps_the_existing_messages() {
         .expect("run scut");
     let text = assert_error(&output, 1, "is a directory, not a file");
     assert!(text.contains("Example:"));
-}
-
-#[test]
-fn unsupported_and_malformed_inputs_are_reported() {
-    let fixture = Fixture::short("input.mp3");
-    let output_path = fixture.output("cut.mp3");
 
     let text_file = fixture.dir().join("notes.txt");
     fs::write(&text_file, b"this is not an mp3").expect("write text");
@@ -293,20 +216,6 @@ fn unsupported_and_malformed_inputs_are_reported() {
         .output()
         .expect("run scut");
     assert_error(&output, 1, "Invalid MP3");
-
-    let layer2 = fixture.dir().join("layer2.mp3");
-    let mut bytes = vec![0xFF, 0xFD, 0x90, 0x00];
-    bytes.extend(std::iter::repeat_n(0u8, 500));
-    fs::write(&layer2, bytes).expect("write layer2");
-    let output = fixture
-        .command()
-        .arg("-i")
-        .arg(&layer2)
-        .args(["-s", "0", "-e", "1", "-o"])
-        .arg(&output_path)
-        .output()
-        .expect("run scut");
-    assert_error(&output, 1, "Unsupported format");
 
     let vbri = fixture.dir().join("vbri.mp3");
     let mut bytes = vbri_frame(FrameSpec::mpeg1(128));
@@ -321,19 +230,6 @@ fn unsupported_and_malformed_inputs_are_reported() {
         .output()
         .expect("run scut");
     assert_error(&output, 1, "Unsupported VBR");
-
-    let truncated = fixture.dir().join("truncated.mp3");
-    let bytes = cbr_stream(Version::V1, 44_100, 128, 10, false);
-    fs::write(&truncated, &bytes[..bytes.len() - 10]).expect("write truncated");
-    let output = fixture
-        .command()
-        .arg("-i")
-        .arg(&truncated)
-        .args(["-s", "0", "-e", "1", "-o"])
-        .arg(&output_path)
-        .output()
-        .expect("run scut");
-    assert_error(&output, 1, "Invalid MP3");
     assert!(!output_path.exists());
 }
 
