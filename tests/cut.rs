@@ -3,8 +3,8 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use scut::{cut, Error};
-use support::{cbr_stream, TempDir, Version};
+use scut::{cut, inspect, Error};
+use support::{cbr_stream, xing_frame, FrameSpec, TempDir, Version};
 
 const FRAME_LEN: usize = 417;
 const FRAME_SAMPLES: f64 = 1152.0;
@@ -195,6 +195,30 @@ fn a_commit_failure_leaves_no_temporary_file() {
     assert!(matches!(error, Error::Write { .. }));
     assert!(out.is_dir());
     assert!(temporary_files(dir.path()).is_empty());
+}
+
+#[test]
+fn scan_handles_buffer_boundaries_and_a_trailing_metadata_frame() {
+    let dir = TempDir::new();
+    let spec = FrameSpec::mpeg1(128);
+    let audio = cbr_stream(Version::V1, 44_100, 128, 200, false);
+    let mut bytes = support::id3v2_tag(65_336 - 10);
+    bytes.extend_from_slice(&xing_frame(spec, 200, 5000, 77));
+    bytes.extend_from_slice(&audio);
+    bytes.extend_from_slice(&xing_frame(spec, 1, 500, 0));
+    let input = dir.path().join("boundary.mp3");
+    fs::write(&input, &bytes).expect("write input");
+
+    let info = inspect(&input).expect("index boundary stream");
+    assert_eq!(info.frame_count, 201);
+    assert!(info.has_vbr_header);
+
+    let out = output(&dir, "boundary-cut.mp3");
+    let result = cut(&input, &out, 1, 2).expect("cut boundary stream");
+    assert_eq!(result.frame_count, 38);
+    let expected = &audio[39 * FRAME_LEN..77 * FRAME_LEN];
+    let actual = fs::read(&out).expect("read output");
+    assert_eq!(&actual[actual.len() - expected.len()..], expected);
 }
 
 #[test]

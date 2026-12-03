@@ -2,38 +2,34 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::header::{FrameHeader, MAX_FRAME_LEN};
-use super::tags::{self, VbrHeader};
+use super::header::FrameHeader;
+use super::tags::{self, VbrHeaderKind};
 use crate::{Error, Result};
 
 const MIN_FRAME_LEN: u64 = 24;
+const FIRST_FRAME_MAX: u64 = 4096;
 
-/// Summary information about a parsed MP3 file.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mp3Info {
-    /// Audible duration in seconds, excluding tags and metadata frames.
     pub duration_seconds: f64,
-    /// Number of audible frames, excluding a Xing/Info metadata frame.
     pub frame_count: usize,
-    /// Sampling rate in hertz.
     pub sample_rate: u32,
-    /// Whether the stream starts with a Xing or Info metadata frame.
     pub has_vbr_header: bool,
 }
 
-/// One MPEG Layer III frame in the input stream.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AudioFrame {
     pub offset: u64,
-    pub len: u32,
     pub start_sample: u64,
-    pub samples: u32,
-    pub header: FrameHeader,
-    pub metadata: bool,
+    pub len: u32,
 }
 
-/// A fully scanned MP3 stream.
-#[derive(Debug)]
+pub(crate) struct VbrFrame {
+    pub header: FrameHeader,
+    pub kind: VbrHeaderKind,
+    pub quality: Option<u32>,
+}
+
 pub(crate) struct Mp3Index {
     pub file_len: u64,
     pub id3v2_len: u64,
@@ -41,7 +37,7 @@ pub(crate) struct Mp3Index {
     pub frames: Vec<AudioFrame>,
     pub sample_rate: u32,
     pub total_samples: u64,
-    pub vbr: Option<VbrHeader>,
+    pub vbr_frame: Option<VbrFrame>,
 }
 
 impl Mp3Index {
@@ -93,40 +89,30 @@ impl Mp3Index {
             frames: scan.frames,
             sample_rate,
             total_samples: scan.total_samples,
-            vbr: scan.vbr,
+            vbr_frame: scan.vbr_frame,
         })
     }
 
     pub(crate) fn duration_seconds(&self) -> f64 {
-        assert!(self.sample_rate > 0, "sample rate must be known");
         self.total_samples as f64 / self.sample_rate as f64
     }
 
-    pub(crate) fn audio_end(&self) -> u64 {
-        if self.id3v1 {
-            self.file_len - tags::ID3V1_LEN
+    pub(crate) fn samples_at(&self, index: usize) -> u64 {
+        if index + 1 < self.frames.len() {
+            self.frames[index + 1].start_sample
         } else {
-            self.file_len
+            self.total_samples
         }
     }
 }
 
-/// Parses an MP3 file and returns its frame-derived duration.
-///
-/// # Errors
-///
-/// Returns [`Error::UnsupportedFormat`] for non-Layer III or free-format
-/// streams, [`Error::UnsupportedVbr`] for VBRI metadata, and
-/// [`Error::InvalidMp3`] for malformed or truncated input.
 pub fn inspect(path: &Path) -> Result<Mp3Info> {
     let index = Mp3Index::build(path)?;
-    let frame_count = index.frames.iter().filter(|frame| !frame.metadata).count();
-    assert!(frame_count > 0, "a built index has audible frames");
     Ok(Mp3Info {
         duration_seconds: index.duration_seconds(),
-        frame_count,
+        frame_count: index.frames.len(),
         sample_rate: index.sample_rate,
-        has_vbr_header: index.vbr.is_some(),
+        has_vbr_header: index.vbr_frame.is_some(),
     })
 }
 
@@ -137,7 +123,7 @@ struct Scan<'a> {
     frames: Vec<AudioFrame>,
     sample_rate: Option<u32>,
     total_samples: u64,
-    vbr: Option<VbrHeader>,
+    vbr_frame: Option<VbrFrame>,
 }
 
 impl<'a> Scan<'a> {
@@ -150,13 +136,18 @@ impl<'a> Scan<'a> {
             frames: Vec::with_capacity(estimate),
             sample_rate: None,
             total_samples: 0,
-            vbr: None,
+            vbr_frame: None,
         }
     }
 
     fn run(&mut self) -> Result<()> {
         let span = self.audio_end - self.position;
         let max_frames = span / MIN_FRAME_LEN + 2;
+        self.reader
+            .seek(SeekFrom::Start(self.position))
+            .map_err(|error| {
+                Error::Internal(format!("seek to {} failed: {error}", self.position))
+            })?;
         for _ in 0..max_frames {
             if self.position >= self.audio_end {
                 break;
@@ -180,7 +171,9 @@ impl<'a> Scan<'a> {
             )));
         }
         let mut bytes = [0u8; 4];
-        read_at(self.reader, offset, &mut bytes)?;
+        self.reader
+            .read_exact(&mut bytes)
+            .map_err(|error| Error::Internal(format!("read at {offset} failed: {error}")))?;
         let header = FrameHeader::parse(&bytes).map_err(|error| match error {
             Error::InvalidMp3(message) => {
                 Error::InvalidMp3(format!("{message} at offset {offset}"))
@@ -197,44 +190,50 @@ impl<'a> Scan<'a> {
             )));
         }
         self.check_sample_rate(&header, offset)?;
-        let first = self.frames.is_empty();
-        let kind = if first {
-            let prefix_len = usize::try_from(frame_len.min(256)).unwrap_or(256);
+        let first = self.frames.is_empty() && self.vbr_frame.is_none();
+        let mut vbr = None;
+        if first {
+            let prefix_len =
+                usize::try_from(frame_len.min(FIRST_FRAME_MAX)).unwrap_or(FIRST_FRAME_MAX as usize);
             let mut prefix = vec![0u8; prefix_len];
-            read_at(self.reader, offset, &mut prefix)?;
-            tags::detect_vbr(&prefix, &header)?
+            prefix[..4].copy_from_slice(&bytes);
+            self.reader
+                .read_exact(&mut prefix[4..])
+                .map_err(|error| Error::Internal(format!("read at {offset} failed: {error}")))?;
+            let skip = frame_len - prefix_len as u64;
+            if skip > 0 {
+                self.reader.seek_relative(skip as i64).map_err(|error| {
+                    Error::Internal(format!("skip to {} failed: {error}", offset + frame_len))
+                })?;
+            }
+            if let Some(parsed) = tags::detect_vbr(&prefix, &header)? {
+                vbr = Some(VbrFrame {
+                    header,
+                    kind: parsed.kind,
+                    quality: parsed.quality,
+                });
+            }
+            self.position = offset + frame_len;
         } else {
-            None
-        };
-        if let Some(kind) = kind {
-            self.vbr = Some(kind);
+            let skip = frame_len - 4;
+            self.reader.seek_relative(skip as i64).map_err(|error| {
+                Error::Internal(format!("skip to {} failed: {error}", offset + frame_len))
+            })?;
+            self.position = offset + frame_len;
         }
-        let metadata = kind.is_some();
-        let start_sample = self.total_samples;
-        if metadata {
-            assert!(
-                self.frames.is_empty(),
-                "only the first frame may be metadata"
-            );
-        } else {
-            self.total_samples = self
-                .total_samples
-                .checked_add(u64::from(header.samples_per_frame))
-                .ok_or_else(|| Error::InvalidMp3("sample count overflow".to_string()))?;
+        if let Some(frame) = vbr {
+            self.vbr_frame = Some(frame);
+            return Ok(());
         }
+        self.total_samples = self
+            .total_samples
+            .checked_add(u64::from(header.samples_per_frame))
+            .ok_or_else(|| Error::InvalidMp3("sample count overflow".to_string()))?;
         self.frames.push(AudioFrame {
             offset,
+            start_sample: self.total_samples - u64::from(header.samples_per_frame),
             len: header.frame_len,
-            start_sample,
-            samples: if metadata {
-                0
-            } else {
-                header.samples_per_frame
-            },
-            header,
-            metadata,
         });
-        self.position = offset + frame_len;
         Ok(())
     }
 
@@ -251,18 +250,4 @@ impl<'a> Scan<'a> {
             ))),
         }
     }
-}
-
-fn read_at(reader: &mut BufReader<File>, offset: u64, buffer: &mut [u8]) -> Result<()> {
-    assert!(!buffer.is_empty(), "read buffer must not be empty");
-    assert!(
-        buffer.len() <= MAX_FRAME_LEN + 4,
-        "read buffer is too large"
-    );
-    reader
-        .seek(SeekFrom::Start(offset))
-        .map_err(|error| Error::Internal(format!("seek to {offset} failed: {error}")))?;
-    reader
-        .read_exact(buffer)
-        .map_err(|error| Error::Internal(format!("read at {offset} failed: {error}")))
 }

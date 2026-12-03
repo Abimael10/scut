@@ -31,9 +31,6 @@ impl VbrHeaderKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VbrHeader {
     pub kind: VbrHeaderKind,
-    pub frames: Option<u32>,
-    pub bytes: Option<u32>,
-    pub toc: Option<[u8; 100]>,
     pub quality: Option<u32>,
 }
 
@@ -164,33 +161,36 @@ fn parse_vbr_block(block: &[u8], kind: VbrHeaderKind) -> Result<VbrHeader> {
         )));
     }
     let mut cursor = 8usize;
-    let frames = if flags & 0x01 != 0 {
-        Some(take_u32(block, &mut cursor)?)
-    } else {
-        None
-    };
-    let bytes = if flags & 0x02 != 0 {
-        Some(take_u32(block, &mut cursor)?)
-    } else {
-        None
-    };
-    let toc = if flags & 0x04 != 0 {
-        Some(take_toc(block, &mut cursor)?)
-    } else {
-        None
-    };
+    skip_u32(block, &mut cursor, flags & 0x01 != 0)?;
+    skip_u32(block, &mut cursor, flags & 0x02 != 0)?;
+    skip_toc(block, &mut cursor, flags & 0x04 != 0)?;
     let quality = if flags & 0x08 != 0 {
         Some(take_u32(block, &mut cursor)?)
     } else {
         None
     };
-    Ok(VbrHeader {
-        kind,
-        frames,
-        bytes,
-        toc,
-        quality,
-    })
+    Ok(VbrHeader { kind, quality })
+}
+
+fn skip_u32(block: &[u8], cursor: &mut usize, present: bool) -> Result<()> {
+    if present {
+        take_u32(block, cursor)?;
+    }
+    Ok(())
+}
+
+fn skip_toc(block: &[u8], cursor: &mut usize, present: bool) -> Result<()> {
+    if !present {
+        return Ok(());
+    }
+    let end = cursor
+        .checked_add(100)
+        .ok_or_else(|| Error::InvalidMp3("VBR header offset overflow".to_string()))?;
+    if end > block.len() {
+        return Err(Error::InvalidMp3("truncated VBR seek table".to_string()));
+    }
+    *cursor = end;
+    Ok(())
 }
 
 fn take_u32(block: &[u8], cursor: &mut usize) -> Result<u32> {
@@ -210,19 +210,6 @@ fn take_u32(block: &[u8], cursor: &mut usize) -> Result<u32> {
     ]);
     *cursor = end;
     Ok(value)
-}
-
-fn take_toc(block: &[u8], cursor: &mut usize) -> Result<[u8; 100]> {
-    let end = cursor
-        .checked_add(100)
-        .ok_or_else(|| Error::InvalidMp3("VBR header offset overflow".to_string()))?;
-    if end > block.len() {
-        return Err(Error::InvalidMp3("truncated VBR seek table".to_string()));
-    }
-    let mut toc = [0u8; 100];
-    toc.copy_from_slice(&block[*cursor..end]);
-    *cursor = end;
-    Ok(toc)
 }
 
 fn find_vbr_magic(frame: &[u8]) -> Option<(usize, VbrHeaderKind)> {
@@ -307,30 +294,16 @@ mod tests {
     }
 
     #[test]
-    fn xing_fields_are_parsed() {
-        let frame = frame_with_block(&xing_block(0x000F));
-        let parsed = detect_vbr(&frame, &header())
-            .expect("valid Xing")
-            .expect("Xing header");
-        assert_eq!(parsed.kind, VbrHeaderKind::Xing);
-        assert_eq!(parsed.frames, Some(42));
-        assert_eq!(parsed.bytes, Some(99_999));
-        assert_eq!(parsed.quality, Some(77));
-        let toc = parsed.toc.expect("seek table");
-        assert_eq!(toc[0], 0);
-        assert_eq!(toc[99], 99);
-    }
-
-    #[test]
-    fn missing_optional_fields_are_reported_as_absent() {
-        let frame = frame_with_block(&xing_block(0));
-        let parsed = detect_vbr(&frame, &header())
-            .expect("valid Xing")
-            .expect("Xing header");
-        assert_eq!(parsed.frames, None);
-        assert_eq!(parsed.bytes, None);
-        assert_eq!(parsed.toc, None);
-        assert_eq!(parsed.quality, None);
+    fn all_flag_combinations_parse() {
+        for flags in 0..16_u32 {
+            let frame = frame_with_block(&xing_block(flags));
+            let parsed = detect_vbr(&frame, &header())
+                .expect("valid Xing")
+                .expect("Xing header");
+            assert_eq!(parsed.kind, VbrHeaderKind::Xing, "flags {flags:#x}");
+            let quality = (flags & 8 != 0).then_some(77);
+            assert_eq!(parsed.quality, quality, "flags {flags:#x}");
+        }
     }
 
     #[test]
@@ -344,11 +317,20 @@ mod tests {
     }
 
     #[test]
-    fn truncated_and_unknown_headers_are_rejected() {
-        assert!(matches!(
-            parse_vbr_block(&xing_block(1)[..8], VbrHeaderKind::Xing),
-            Err(Error::InvalidMp3(_))
-        ));
+    fn truncated_blocks_are_rejected() {
+        for flags in 0..16_u32 {
+            let block = xing_block(flags);
+            for cut in 0..block.len() {
+                assert!(
+                    parse_vbr_block(&block[..cut], VbrHeaderKind::Xing).is_err(),
+                    "flags {flags:#x} cut {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_flags_are_rejected() {
         let unknown = frame_with_block(&xing_block(0x0010));
         assert!(matches!(
             detect_vbr(&unknown, &header()),
