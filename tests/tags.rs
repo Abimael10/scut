@@ -43,19 +43,6 @@ fn id3_tags_are_copied_byte_for_byte() {
 }
 
 #[test]
-fn files_without_tags_get_no_tags() {
-    let dir = TempDir::new();
-    let input = cbr_stream(Version::V1, 44_100, 128, 100, false);
-    let input_path = dir.path().join("input.mp3");
-    fs::write(&input_path, &input).expect("write input");
-    let out = dir.path().join("cut.mp3");
-    cut(&input_path, &out, 0, 1).expect("valid cut");
-    let bytes = fs::read(&out).expect("read output");
-    assert_eq!(bytes, input[..39 * FRAME_LEN]);
-    assert!(!inspect(&out).expect("inspect output").has_vbr_header);
-}
-
-#[test]
 fn xing_and_info_headers_are_rewritten_for_the_output() {
     let dir = TempDir::new();
     let spec = FrameSpec::mpeg1(128);

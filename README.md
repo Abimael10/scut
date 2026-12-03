@@ -63,16 +63,6 @@ The output is written to a hidden temporary file in the destination directory an
 
 scut refuses an output path that resolves to the input file, including relative aliases and symlinks. The input file is never modified.
 
-## Performance
-
-The one-hour check generates a 44.1 kHz, 128 kbps CBR stream, indexes it, and cuts the full hour:
-
-```bash
-cargo test --release --test performance -- --ignored --nocapture
-```
-
-The budgets are 1 second to index, 2 seconds for the cut, and 32 MiB of peak memory. Measured on Linux x86_64: about 13 ms to index, 46 ms for the cut, and 6.3 MiB peak memory.
-
 ## Limitations
 
 - Cuts are frame-aligned, not sample-accurate. A frame is about 26 ms at 44.1 kHz, so the result can differ from the requested range by less than one frame.

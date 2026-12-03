@@ -34,12 +34,6 @@ impl TempDir {
     pub fn path(&self) -> &Path {
         &self.path
     }
-
-    pub fn file(&self, name: &str) -> PathBuf {
-        let path = self.path.join(name);
-        fs::write(&path, b"placeholder").expect("write placeholder");
-        path
-    }
 }
 
 impl Drop for TempDir {
@@ -48,10 +42,10 @@ impl Drop for TempDir {
     }
 }
 
-pub const MPEG1_BITRATES: [u32; 14] = [
+const MPEG1_BITRATES: [u32; 14] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
 ];
-pub const MPEG2_BITRATES: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+const MPEG2_BITRATES: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Version {
@@ -61,7 +55,7 @@ pub enum Version {
 }
 
 impl Version {
-    pub fn sample_rates(self) -> [u32; 3] {
+    fn sample_rates(self) -> [u32; 3] {
         match self {
             Version::V1 => [44_100, 48_000, 32_000],
             Version::V2 => [22_050, 24_000, 16_000],
@@ -69,14 +63,14 @@ impl Version {
         }
     }
 
-    pub fn samples_per_frame(self) -> u32 {
+    fn samples_per_frame(self) -> u32 {
         match self {
             Version::V1 => 1152,
             Version::V2 | Version::V25 => 576,
         }
     }
 
-    pub fn bits(self) -> u32 {
+    fn bits(self) -> u32 {
         match self {
             Version::V1 => 0b11,
             Version::V2 => 0b10,
@@ -84,7 +78,7 @@ impl Version {
         }
     }
 
-    pub fn bitrates(self) -> &'static [u32] {
+    fn bitrates(self) -> &'static [u32] {
         match self {
             Version::V1 => &MPEG1_BITRATES,
             Version::V2 | Version::V25 => &MPEG2_BITRATES,
@@ -94,11 +88,11 @@ impl Version {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrameSpec {
-    pub version: Version,
-    pub sample_rate: u32,
-    pub bitrate_kbps: u32,
-    pub padding: bool,
-    pub mono: bool,
+    version: Version,
+    sample_rate: u32,
+    bitrate_kbps: u32,
+    padding: bool,
+    mono: bool,
 }
 
 impl FrameSpec {
@@ -112,7 +106,7 @@ impl FrameSpec {
         }
     }
 
-    pub fn bitrate_index(self) -> u32 {
+    fn bitrate_index(self) -> u32 {
         self.version
             .bitrates()
             .iter()
@@ -121,7 +115,7 @@ impl FrameSpec {
             .expect("valid bitrate")
     }
 
-    pub fn rate_index(self) -> u32 {
+    fn rate_index(self) -> u32 {
         self.version
             .sample_rates()
             .iter()
@@ -148,18 +142,14 @@ impl FrameSpec {
         value.to_be_bytes()
     }
 
-    pub fn frame_len(self) -> usize {
+    fn frame_len(self) -> usize {
         let samples = self.version.samples_per_frame() as usize;
         let bytes = (samples / 8) * self.bitrate_kbps as usize * 1000 / self.sample_rate as usize;
         bytes + usize::from(self.padding)
     }
-
-    pub fn samples(self) -> u32 {
-        self.version.samples_per_frame()
-    }
 }
 
-pub fn make_frame(spec: FrameSpec, fill: u8) -> Vec<u8> {
+fn make_frame(spec: FrameSpec, fill: u8) -> Vec<u8> {
     let length = spec.frame_len();
     assert!(length >= 4, "frame must hold a header");
     let mut frame = vec![fill; length];
@@ -242,7 +232,7 @@ pub fn syncsafe(value: usize) -> [u8; 4] {
     ]
 }
 
-pub fn xing_offset(spec: FrameSpec) -> usize {
+fn xing_offset(spec: FrameSpec) -> usize {
     let side_info = match (spec.version, spec.mono) {
         (Version::V1, false) => 32,
         (Version::V1, true) => 17,
@@ -252,13 +242,7 @@ pub fn xing_offset(spec: FrameSpec) -> usize {
     4 + side_info
 }
 
-pub fn vbr_frame(
-    spec: FrameSpec,
-    magic: &[u8; 4],
-    frames: u32,
-    bytes: u32,
-    quality: u32,
-) -> Vec<u8> {
+fn vbr_frame(spec: FrameSpec, magic: &[u8; 4], frames: u32, bytes: u32, quality: u32) -> Vec<u8> {
     let mut frame = vec![0u8; spec.frame_len()];
     frame[..4].copy_from_slice(&spec.header());
     let offset = xing_offset(spec);
