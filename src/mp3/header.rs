@@ -201,6 +201,14 @@ impl FrameHeader {
 mod tests {
     use super::*;
 
+    const MPEG1_RATES: [u32; 3] = [44_100, 48_000, 32_000];
+    const MPEG2_RATES: [u32; 3] = [22_050, 24_000, 16_000];
+    const MPEG25_RATES: [u32; 3] = [11_025, 12_000, 8_000];
+    const MPEG1_BITRATES: [u32; 14] = [
+        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const MPEG2_BITRATES: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
     fn raw(version: u32, bitrate_index: u32, rate_index: u32, mono: bool) -> [u8; 4] {
         let mut word = 0xFFE0_0000;
         word |= version << 19;
@@ -216,13 +224,14 @@ mod tests {
 
     #[test]
     fn every_valid_combination_parses() {
-        for (bits, version) in [
-            (0b11, MpegVersion::V1),
-            (0b10, MpegVersion::V2),
-            (0, MpegVersion::V25),
-        ] {
-            for (rate_index, rate) in version.sample_rates().iter().enumerate() {
-                for (bitrate_index, bitrate) in version.bitrates().iter().enumerate() {
+        let versions: [(u32, MpegVersion, &[u32], &[u32]); 3] = [
+            (0b11, MpegVersion::V1, &MPEG1_RATES, &MPEG1_BITRATES),
+            (0b10, MpegVersion::V2, &MPEG2_RATES, &MPEG2_BITRATES),
+            (0, MpegVersion::V25, &MPEG25_RATES, &MPEG2_BITRATES),
+        ];
+        for (bits, version, rates, bitrates) in versions {
+            for (rate_index, rate) in rates.iter().enumerate() {
+                for (bitrate_index, bitrate) in bitrates.iter().enumerate() {
                     let bytes = raw(bits, bitrate_index as u32 + 1, rate_index as u32, false);
                     let header = FrameHeader::parse(&bytes).expect("valid header");
                     assert_eq!(header.version, version);
@@ -238,6 +247,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn known_frame_lengths_match_the_specification() {
+        let header = FrameHeader::parse(&raw(0b11, 9, 0, false)).expect("128 kbps at 44.1 kHz");
+        assert_eq!(header.frame_len as usize, 417);
+
+        let mut word = u32::from_be_bytes(raw(0b11, 9, 0, false));
+        word |= 1 << 9;
+        let header = FrameHeader::parse(&word.to_be_bytes()).expect("padded frame");
+        assert_eq!(header.frame_len as usize, 418);
+
+        let header = FrameHeader::parse(&raw(0b10, 8, 0, false)).expect("64 kbps at 22.05 kHz");
+        assert_eq!(header.sample_rate, 22_050);
+        assert_eq!(header.bitrate_kbps, 64);
+        assert_eq!(header.frame_len as usize, 208);
     }
 
     #[test]
