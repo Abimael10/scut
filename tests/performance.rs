@@ -11,9 +11,9 @@ use support::{make_frame, FrameSpec, TempDir};
 /// Frames in one hour at 44.1 kHz: 3600 * 44100 / 1152, rounded up.
 const ONE_HOUR_FRAMES: usize = 137_813;
 const FRAME_LEN: u64 = 417;
-const INDEX_BUDGET: Duration = Duration::from_secs(2);
-const CUT_BUDGET: Duration = Duration::from_secs(5);
-const MEMORY_BUDGET: u64 = 128 * 1024 * 1024;
+const INDEX_BUDGET: Duration = Duration::from_secs(1);
+const CUT_BUDGET: Duration = Duration::from_secs(2);
+const MEMORY_BUDGET: u64 = 32 * 1024 * 1024;
 
 fn write_one_hour(path: &Path) {
     assert!(!path.as_os_str().is_empty(), "input path is not empty");
