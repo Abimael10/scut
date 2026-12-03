@@ -6,5 +6,4 @@ mod index;
 mod tags;
 
 pub use cut::{cut, CutResult};
-pub use header::{ChannelMode, FrameHeader, MpegVersion};
 pub use index::{inspect, Mp3Info};

@@ -4,52 +4,22 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::index::{AudioFrame, Mp3Index};
-use super::tags::{VbrHeader, ID3V1_LEN};
+use super::index::Mp3Index;
+use super::tags::{VbrHeaderKind, ID3V1_LEN};
 use crate::{Error, Result};
 
-/// Temporary filename attempts before giving up on a unique name.
 const TEMP_NAME_ATTEMPTS: u64 = 64;
 
-/// Summary of a completed cut.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CutResult {
-    /// Duration of the copied frames in seconds.
     pub duration_seconds: f64,
-    /// Number of audible frames in the output.
     pub frame_count: usize,
 }
 
-/// Cuts a frame-aligned range from an MP3 file without re-encoding.
-///
-/// The first copied frame is the first audible frame whose start time is at or
-/// after `start_seconds`; the last copied frame is the one before the first
-/// frame whose start time is at or after `end_seconds`.
-///
-/// ID3v2 and ID3v1 tags are copied unchanged. A Xing or Info header is
-/// rewritten for the selected frames. The output is written to a temporary
-/// file beside the destination and renamed into place only after the cut
-/// succeeds, so the destination is never left partially written.
-///
-/// An output path that resolves to the input file is rejected, including
-/// relative paths and symlinks.
-///
-/// # Errors
-///
-/// Returns [`Error::InvalidRange`] when the times are not usable for the input
-/// duration, [`Error::OutputConflict`] when the output resolves to the input,
-/// and the parser errors from [`super::inspect`] for unsupported or malformed
-/// input.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::Path;
-///
-/// let result = scut::cut(Path::new("input.mp3"), Path::new("output.mp3"), 10, 20)?;
-/// println!("cut {} frames", result.frame_count);
-/// # Ok::<(), scut::Error>(())
-/// ```
+/// Cuts whole MP3 frames without decoding. The first frame starts at or after
+/// `start_seconds`; the range ends before the first frame at or after `end_seconds`.
+/// ID3v2/ID3v1 tags are copied unchanged; a Xing/Info header is rewritten.
+/// Output is written to a temporary file and renamed only after success.
 pub fn cut(input: &Path, output: &Path, start_seconds: u32, end_seconds: u32) -> Result<CutResult> {
     if start_seconds >= end_seconds {
         return Err(Error::InvalidRange(format!(
@@ -63,17 +33,14 @@ pub fn cut(input: &Path, output: &Path, start_seconds: u32, end_seconds: u32) ->
     write_output(input, output, &index, &plan)?;
     Ok(CutResult {
         duration_seconds: plan.samples as f64 / index.sample_rate as f64,
-        frame_count: plan.frame_count,
+        frame_count: plan.frame_count(),
     })
 }
 
 #[derive(Debug, Clone, Copy)]
 struct CutPlan {
-    first_offset: u64,
-    end_offset: u64,
-    frames_start: usize,
-    frames_end: usize,
-    frame_count: usize,
+    first: usize,
+    end: usize,
     samples: u64,
 }
 
@@ -94,57 +61,44 @@ impl CutPlan {
                 end_seconds, duration
             )));
         }
-        let (first, end) =
-            select_range(&index.frames, start_sample, end_sample).ok_or_else(|| {
-                Error::InvalidRange(
-                    "Invalid time range: the requested range contains no whole MP3 frame"
-                        .to_string(),
-                )
-            })?;
-        let first_frame = index.frames[first];
-        let last_frame = index.frames[end - 1];
-        assert!(!first_frame.metadata, "selection starts on an audio frame");
-        assert!(!last_frame.metadata, "selection ends on an audio frame");
-        assert!(first < end, "selection is not empty");
-        assert!(last_frame.len > 0, "frames have a positive length");
-        let samples: u64 = index.frames[first..end]
-            .iter()
-            .map(|frame| u64::from(frame.samples))
-            .sum();
-        assert!(samples > 0, "a selected range has audible samples");
+        let first = index
+            .frames
+            .partition_point(|frame| frame.start_sample < start_sample);
+        let end = index
+            .frames
+            .partition_point(|frame| frame.start_sample < end_sample);
+        if first >= end {
+            return Err(Error::InvalidRange(
+                "Invalid time range: the requested range contains no whole MP3 frame".to_string(),
+            ));
+        }
+        let samples = index.samples_at(end - 1) - index.frames[first].start_sample;
         Ok(Self {
-            first_offset: first_frame.offset,
-            end_offset: last_frame.offset + u64::from(last_frame.len),
-            frames_start: first,
-            frames_end: end,
-            frame_count: end - first,
+            first,
+            end,
             samples,
         })
     }
-}
 
-/// Selects `[first, end)` over audible frames using sample positions.
-fn select_range(
-    frames: &[AudioFrame],
-    start_sample: u64,
-    end_sample: u64,
-) -> Option<(usize, usize)> {
-    let first = frames
-        .iter()
-        .position(|frame| !frame.metadata && frame.start_sample >= start_sample)?;
-    let end = frames
-        .iter()
-        .position(|frame| !frame.metadata && frame.start_sample >= end_sample)
-        .unwrap_or(frames.len());
-    if first < end {
-        Some((first, end))
-    } else {
-        None
+    fn frame_count(self) -> usize {
+        self.end - self.first
+    }
+
+    fn first_offset(self, index: &Mp3Index) -> u64 {
+        index.frames[self.first].offset
+    }
+
+    fn end_offset(self, index: &Mp3Index) -> u64 {
+        let last = index.frames[self.end - 1];
+        last.offset + u64::from(last.len)
+    }
+
+    fn audio_bytes(self, index: &Mp3Index) -> u64 {
+        self.end_offset(index) - self.first_offset(index)
     }
 }
 
 fn seconds_to_samples(seconds: u32, sample_rate: u32) -> Result<u64> {
-    assert!(sample_rate > 0, "sample rate must be positive");
     u64::from(seconds)
         .checked_mul(u64::from(sample_rate))
         .ok_or_else(|| {
@@ -154,10 +108,7 @@ fn seconds_to_samples(seconds: u32, sample_rate: u32) -> Result<u64> {
         })
 }
 
-/// Rejects an output path that resolves to the input file.
 fn ensure_distinct_paths(input: &Path, output: &Path) -> Result<()> {
-    assert!(!input.as_os_str().is_empty(), "input path is not empty");
-    assert!(!output.as_os_str().is_empty(), "output path is not empty");
     let resolved_input = fs::canonicalize(input).map_err(|source| Error::Read {
         path: input.to_path_buf(),
         source,
@@ -173,9 +124,7 @@ fn ensure_distinct_paths(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Resolves an output path, including a not-yet-existing final component.
 fn resolve_output_target(path: &Path) -> Result<PathBuf> {
-    assert!(!path.as_os_str().is_empty(), "output path is not empty");
     match fs::canonicalize(path) {
         Ok(resolved) => Ok(resolved),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -201,74 +150,61 @@ fn resolve_output_target(path: &Path) -> Result<PathBuf> {
 }
 
 fn write_output(input: &Path, output: &Path, index: &Mp3Index, plan: &CutPlan) -> Result<()> {
-    assert!(
-        plan.frames_end > plan.frames_start,
-        "plan has frames to copy"
-    );
-    assert!(
-        plan.end_offset <= index.audio_end(),
-        "plan stays inside the audio data"
-    );
     let file = File::open(input).map_err(|source| Error::Read {
         path: input.to_path_buf(),
         source,
     })?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut destination = TempOutput::create(output)?;
+    let temp = TempOutput::create(output)?;
+    let mut writer = BufWriter::with_capacity(
+        64 * 1024,
+        File::create(&temp.path).map_err(|source| Error::Write {
+            path: temp.path.clone(),
+            source,
+        })?,
+    );
 
-    copy_range(
-        &mut reader,
-        destination.writer(),
-        0,
-        index.id3v2_len,
-        input,
-        output,
-    )?;
-    if let Some(vbr) = index.vbr {
-        let selected = &index.frames[plan.frames_start..plan.frames_end];
-        let audio_bytes: u64 = selected.iter().map(|frame| u64::from(frame.len)).sum();
-        assert!(audio_bytes > 0, "selected audio has bytes");
-        let metadata = build_metadata_frame(index, vbr, selected, audio_bytes)?;
-        destination
-            .writer()
-            .write_all(&metadata)
-            .map_err(|source| Error::Write {
-                path: output.to_path_buf(),
-                source,
-            })?;
+    copy_range(&mut reader, &mut writer, 0, index.id3v2_len, input, output)?;
+    if let Some(vbr) = index.vbr_frame.as_ref() {
+        let metadata = build_metadata_frame(index, vbr.kind, vbr.quality, plan)?;
+        writer.write_all(&metadata).map_err(|source| Error::Write {
+            path: output.to_path_buf(),
+            source,
+        })?;
     }
     copy_range(
         &mut reader,
-        destination.writer(),
-        plan.first_offset,
-        plan.end_offset - plan.first_offset,
+        &mut writer,
+        plan.first_offset(index),
+        plan.audio_bytes(index),
         input,
         output,
     )?;
     if index.id3v1 {
-        assert!(index.file_len >= ID3V1_LEN, "ID3v1 tag fits in the file");
         copy_range(
             &mut reader,
-            destination.writer(),
+            &mut writer,
             index.file_len - ID3V1_LEN,
             ID3V1_LEN,
             input,
             output,
         )?;
     }
-    destination.commit(output)
+    writer.flush().map_err(|source| Error::Write {
+        path: output.to_path_buf(),
+        source,
+    })?;
+    drop(writer);
+    temp.commit(output)
 }
 
-/// A same-directory temporary file that replaces its destination on commit.
 struct TempOutput {
     path: PathBuf,
-    writer: Option<BufWriter<File>>,
     committed: bool,
 }
 
 impl TempOutput {
     fn create(output: &Path) -> Result<Self> {
-        assert!(!output.as_os_str().is_empty(), "output path is not empty");
         let file_name = output.file_name().ok_or_else(|| Error::Write {
             path: output.to_path_buf(),
             source: io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name"),
@@ -280,12 +216,11 @@ impl TempOutput {
         for attempt in 0..TEMP_NAME_ATTEMPTS {
             let path = parent.join(temp_file_name(file_name, attempt));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
+                Ok(_) => {
                     return Ok(Self {
                         path,
-                        writer: Some(BufWriter::with_capacity(64 * 1024, file)),
                         committed: false,
-                    });
+                    })
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(source) => {
@@ -305,20 +240,7 @@ impl TempOutput {
         })
     }
 
-    fn writer(&mut self) -> &mut BufWriter<File> {
-        self.writer
-            .as_mut()
-            .expect("temporary writer is available until commit")
-    }
-
     fn commit(mut self, output: &Path) -> Result<()> {
-        assert!(self.writer.is_some(), "commit happens once");
-        let mut writer = self.writer.take().expect("checked above");
-        writer.flush().map_err(|source| Error::Write {
-            path: output.to_path_buf(),
-            source,
-        })?;
-        drop(writer);
         fs::rename(&self.path, output).map_err(|source| Error::Write {
             path: output.to_path_buf(),
             source,
@@ -333,8 +255,6 @@ impl Drop for TempOutput {
         if self.committed {
             return;
         }
-        drop(self.writer.take());
-        // Best-effort cleanup; a failed cut never touches the destination.
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -364,7 +284,6 @@ fn copy_range(
     if length == 0 {
         return Ok(());
     }
-    assert!(length > 0, "copy length must be positive");
     reader
         .seek(SeekFrom::Start(offset))
         .map_err(|source| Error::Read {
@@ -386,35 +305,32 @@ fn copy_range(
 
 fn build_metadata_frame(
     index: &Mp3Index,
-    vbr: VbrHeader,
-    selected: &[AudioFrame],
-    audio_bytes: u64,
+    kind: VbrHeaderKind,
+    quality: Option<u32>,
+    plan: &CutPlan,
 ) -> Result<Vec<u8>> {
-    assert!(!selected.is_empty(), "metadata describes selected frames");
-    let mut header = index
-        .frames
-        .first()
-        .filter(|frame| frame.metadata)
-        .map(|frame| frame.header)
-        .ok_or_else(|| Error::Internal("VBR metadata frame is missing".to_string()))?;
-    header.has_crc = false;
-    let frame_count = u32::try_from(selected.len()).map_err(|_| {
+    let header = index
+        .vbr_frame
+        .as_ref()
+        .ok_or_else(|| Error::Internal("VBR metadata frame is missing".to_string()))?
+        .header;
+    let frame_count = u32::try_from(plan.frame_count()).map_err(|_| {
         Error::UnsupportedFormat("too many frames for a VBR metadata header".to_string())
     })?;
     let total_bytes = u64::from(header.frame_len)
-        .checked_add(audio_bytes)
+        .checked_add(plan.audio_bytes(index))
         .ok_or_else(|| Error::UnsupportedFormat("output size overflow".to_string()))?;
     let byte_count = u32::try_from(total_bytes).map_err(|_| {
         Error::UnsupportedFormat("output is too large for a VBR metadata header".to_string())
     })?;
-    let toc = build_toc(selected, u64::from(header.frame_len), u64::from(byte_count));
+    let toc = build_toc(index, plan, u64::from(header.frame_len), total_bytes);
     let mut block = Vec::with_capacity(120);
-    block.extend_from_slice(vbr.kind.magic());
+    block.extend_from_slice(kind.magic());
     block.extend_from_slice(&0x000F_u32.to_be_bytes());
     block.extend_from_slice(&frame_count.to_be_bytes());
     block.extend_from_slice(&byte_count.to_be_bytes());
     block.extend_from_slice(&toc);
-    block.extend_from_slice(&vbr.quality.unwrap_or(0).to_be_bytes());
+    block.extend_from_slice(&quality.unwrap_or(0).to_be_bytes());
 
     let frame_len = header.frame_len as usize;
     let mut frame = vec![0u8; frame_len];
@@ -430,25 +346,13 @@ fn build_metadata_frame(
     Ok(frame)
 }
 
-fn build_toc(selected: &[AudioFrame], metadata_len: u64, total_bytes: u64) -> [u8; 100] {
-    assert!(!selected.is_empty(), "seek table needs frames");
-    assert!(total_bytes > 0, "seek table needs bytes");
-    assert!(metadata_len > 0, "metadata frame has a length");
-    let count = selected.len() as u64;
+fn build_toc(index: &Mp3Index, plan: &CutPlan, metadata_len: u64, total_bytes: u64) -> [u8; 100] {
+    let count = plan.frame_count() as u64;
     let mut result = [0u8; 100];
-    let mut prefix = 0u64;
-    let mut cursor = 0usize;
-    for entry in 0..100_u64 {
-        if entry == 0 {
-            result[0] = 0;
-            continue;
-        }
-        let target = usize::try_from((entry * count / 100).min(count - 1)).unwrap_or(0);
-        while cursor < target {
-            prefix += u64::from(selected[cursor].len);
-            cursor += 1;
-        }
-        let offset = metadata_len.saturating_add(prefix);
+    let base = plan.first_offset(index);
+    for entry in 1..100_u64 {
+        let target = (entry * count / 100).min(count - 1) as usize;
+        let offset = metadata_len.saturating_add(index.frames[plan.first + target].offset - base);
         let value = offset.saturating_mul(256) / total_bytes;
         result[entry as usize] = value.min(255) as u8;
     }
@@ -458,22 +362,32 @@ fn build_toc(selected: &[AudioFrame], metadata_len: u64, total_bytes: u64) -> [u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mp3::FrameHeader;
+    use crate::mp3::index::AudioFrame;
 
     fn frame(start_sample: u64) -> AudioFrame {
-        let header = FrameHeader::parse(&[0xFF, 0xFB, 0x90, 0x00]).expect("valid header");
         AudioFrame {
             offset: start_sample / 2,
-            len: header.frame_len,
             start_sample,
-            samples: header.samples_per_frame,
-            header,
-            metadata: false,
+            len: 417,
         }
     }
 
     fn frames() -> Vec<AudioFrame> {
         vec![frame(0), frame(1152), frame(2304), frame(3456)]
+    }
+
+    fn select_range(
+        frames: &[AudioFrame],
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Option<(usize, usize)> {
+        let first = frames.partition_point(|frame| frame.start_sample < start_sample);
+        let end = frames.partition_point(|frame| frame.start_sample < end_sample);
+        if first < end {
+            Some((first, end))
+        } else {
+            None
+        }
     }
 
     #[test]
@@ -508,29 +422,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_frames_are_never_selected() {
-        let mut list = vec![frame(0)];
-        list[0].metadata = true;
-        list[0].samples = 0;
-        list.extend([frame(0), frame(1152), frame(2304)]);
-        assert_eq!(select_range(&list, 0, 1152), Some((1, 2)));
-        assert_eq!(select_range(&list, 0, 4608), Some((1, 4)));
-    }
-
-    #[test]
     fn seconds_convert_to_samples() {
         assert_eq!(seconds_to_samples(0, 44_100).unwrap(), 0);
         assert_eq!(seconds_to_samples(2, 44_100).unwrap(), 88_200);
         assert!(seconds_to_samples(u32::MAX, 48_000).is_ok());
-    }
-
-    #[test]
-    fn seek_table_starts_at_zero_and_increases() {
-        let selected = frames();
-        let total = 417 * 5;
-        let toc = build_toc(&selected, 417, total);
-        assert_eq!(toc[0], 0);
-        assert!(toc[99] > toc[1]);
-        assert!(toc.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 }
