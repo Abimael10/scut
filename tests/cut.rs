@@ -222,6 +222,21 @@ fn scan_handles_buffer_boundaries_and_a_trailing_metadata_frame() {
 }
 
 #[test]
+fn empty_paths_are_errors() {
+    let dir = TempDir::new();
+    let (input, _) = fixture(&dir, 10);
+    let out = output(&dir, "cut.mp3");
+    assert!(matches!(
+        cut(Path::new(""), &out, 0, 1),
+        Err(Error::Read { .. })
+    ));
+    assert!(matches!(
+        cut(&input, Path::new(""), 0, 1),
+        Err(Error::Write { .. })
+    ));
+}
+
+#[test]
 fn missing_input_is_a_read_error() {
     let dir = TempDir::new();
     let missing = dir.path().join("missing.mp3");

@@ -2,12 +2,11 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::header::FrameHeader;
+use super::header::{FrameHeader, MAX_FRAME_LEN};
 use super::tags::{self, VbrHeaderKind};
 use crate::{Error, Result};
 
 const MIN_FRAME_LEN: u64 = 24;
-const FIRST_FRAME_MAX: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mp3Info {
@@ -193,20 +192,13 @@ impl<'a> Scan<'a> {
         let first = self.frames.is_empty() && self.vbr_frame.is_none();
         let mut vbr = None;
         if first {
-            let prefix_len =
-                usize::try_from(frame_len.min(FIRST_FRAME_MAX)).unwrap_or(FIRST_FRAME_MAX as usize);
-            let mut prefix = vec![0u8; prefix_len];
+            let mut buffer = [0u8; MAX_FRAME_LEN];
+            let prefix = &mut buffer[..frame_len as usize];
             prefix[..4].copy_from_slice(&bytes);
             self.reader
                 .read_exact(&mut prefix[4..])
                 .map_err(|error| Error::Internal(format!("read at {offset} failed: {error}")))?;
-            let skip = frame_len - prefix_len as u64;
-            if skip > 0 {
-                self.reader.seek_relative(skip as i64).map_err(|error| {
-                    Error::Internal(format!("skip to {} failed: {error}", offset + frame_len))
-                })?;
-            }
-            if let Some(parsed) = tags::detect_vbr(&prefix, &header)? {
+            if let Some(parsed) = tags::detect_vbr(prefix, &header)? {
                 vbr = Some(VbrFrame {
                     header,
                     kind: parsed.kind,
