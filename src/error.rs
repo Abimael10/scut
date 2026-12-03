@@ -2,24 +2,15 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-/// Errors returned by the MP3 engine and the CLI boundary.
 #[derive(Debug)]
 pub enum Error {
-    /// An input file could not be opened or read.
     Read { path: PathBuf, source: io::Error },
-    /// An output file could not be written.
     Write { path: PathBuf, source: io::Error },
-    /// The input is not a structurally valid MP3 stream.
     InvalidMp3(String),
-    /// The input uses a format scut does not support.
     UnsupportedFormat(String),
-    /// The input uses a VBR header scut does not support.
     UnsupportedVbr(String),
-    /// The requested time range is not usable.
     InvalidRange(String),
-    /// The output path conflicts with the input or another path.
     OutputConflict(String),
-    /// An unexpected internal failure.
     Internal(String),
 }
 

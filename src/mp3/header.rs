@@ -1,8 +1,5 @@
-use std::fmt;
-
 use crate::{Error, Result};
 
-/// Largest frame scut accepts, in bytes.
 pub(crate) const MAX_FRAME_LEN: usize = 2048;
 
 const MPEG1_LAYER3_BITRATES: [u32; 14] = [
@@ -11,19 +8,14 @@ const MPEG1_LAYER3_BITRATES: [u32; 14] = [
 const MPEG2_LAYER3_BITRATES: [u32; 14] =
     [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
-/// MPEG audio version carried by a frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MpegVersion {
-    /// MPEG-1 (32 kHz to 48 kHz, 1152 samples per frame).
     V1,
-    /// MPEG-2 (16 kHz to 24 kHz, 576 samples per frame).
     V2,
-    /// MPEG-2.5 (8 kHz to 12 kHz, 576 samples per frame).
     V25,
 }
 
 impl MpegVersion {
-    /// Sample rates supported by this version, in header index order.
     pub fn sample_rates(self) -> [u32; 3] {
         match self {
             MpegVersion::V1 => [44_100, 48_000, 32_000],
@@ -32,7 +24,6 @@ impl MpegVersion {
         }
     }
 
-    /// Number of decoded samples in one Layer III frame.
     pub fn samples_per_frame(self) -> u32 {
         match self {
             MpegVersion::V1 => 1152,
@@ -57,21 +48,15 @@ impl MpegVersion {
     }
 }
 
-/// Channel layout carried by a frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelMode {
-    /// Two independent channels.
     Stereo,
-    /// Mid/side or intensity joint stereo.
     JointStereo,
-    /// Two independently coded channels.
     DualChannel,
-    /// A single channel.
     Mono,
 }
 
 impl ChannelMode {
-    /// Whether this layout has one channel.
     pub fn is_mono(self) -> bool {
         matches!(self, ChannelMode::Mono)
     }
@@ -86,33 +71,21 @@ impl ChannelMode {
     }
 }
 
-/// A parsed MPEG Layer III frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
-    /// MPEG version.
     pub version: MpegVersion,
-    /// Sampling rate in hertz.
     pub sample_rate: u32,
-    /// Nominal bitrate in kilobits per second.
     pub bitrate_kbps: u32,
-    /// Whether the frame carries one padding byte.
     pub padding: bool,
-    /// Channel layout.
     pub channel_mode: ChannelMode,
-    /// Whether a two-byte CRC follows the header.
     pub has_crc: bool,
-    /// Total frame size in bytes, including header and optional CRC.
     pub frame_len: u32,
-    /// Samples produced by the frame.
     pub samples_per_frame: u32,
+    bitrate_index: u8,
+    rate_index: u8,
 }
 
 impl FrameHeader {
-    /// Parses a four-byte MPEG Layer III header.
-    ///
-    /// Returns [`Error::UnsupportedFormat`] for valid MPEG audio that is not
-    /// Layer III or uses a free-format bitrate, and [`Error::InvalidMp3`] for
-    /// reserved or malformed fields.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 4 {
             return Err(Error::InvalidMp3(format!(
@@ -165,10 +138,11 @@ impl FrameHeader {
             has_crc,
             frame_len: frame_len as u32,
             samples_per_frame,
+            bitrate_index: bitrate_index as u8,
+            rate_index: rate_index as u8,
         })
     }
 
-    /// Bytes of MPEG side information between the header and the audio payload.
     pub fn side_info_len(self) -> usize {
         match (self.version, self.channel_mode.is_mono()) {
             (MpegVersion::V1, false) => 32,
@@ -178,30 +152,14 @@ impl FrameHeader {
         }
     }
 
-    /// Re-encodes this header into its four-byte form.
-    ///
-    /// The result round-trips through [`FrameHeader::parse`] for every header
-    /// produced by this parser.
     pub fn to_bytes(self) -> [u8; 4] {
         let version_bits = match self.version {
             MpegVersion::V1 => 0b11,
             MpegVersion::V2 => 0b10,
             MpegVersion::V25 => 0b00,
         };
-        let bitrate_index = self
-            .version
-            .bitrates()
-            .iter()
-            .position(|value| *value == self.bitrate_kbps)
-            .map(|index| index as u32 + 1)
-            .expect("a parsed header has a valid bitrate");
-        let rate_index = self
-            .version
-            .sample_rates()
-            .iter()
-            .position(|value| *value == self.sample_rate)
-            .map(|index| index as u32)
-            .expect("a parsed header has a valid sample rate");
+        let bitrate_index = u32::from(self.bitrate_index);
+        let rate_index = u32::from(self.rate_index);
         let mode_bits = match self.channel_mode {
             ChannelMode::Stereo => 0b00,
             ChannelMode::JointStereo => 0b01,
@@ -236,16 +194,6 @@ impl FrameHeader {
     fn frame_len(samples: u32, bitrate_kbps: u32, sample_rate: u32, padding: bool) -> usize {
         let bytes = (samples as usize / 8) * bitrate_kbps as usize * 1000 / sample_rate as usize;
         bytes + usize::from(padding)
-    }
-}
-
-impl fmt::Display for MpegVersion {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MpegVersion::V1 => formatter.write_str("MPEG-1"),
-            MpegVersion::V2 => formatter.write_str("MPEG-2"),
-            MpegVersion::V25 => formatter.write_str("MPEG-2.5"),
-        }
     }
 }
 
@@ -293,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn padding_and_mono_are_recognized() {
+    fn padding_mono_and_crc_are_recognized() {
         let mut word = u32::from_be_bytes(raw(0b11, 9, 0, true));
         word |= 1 << 9;
         let header = FrameHeader::parse(&word.to_be_bytes()).expect("valid header");
@@ -301,10 +249,7 @@ mod tests {
         assert!(header.channel_mode.is_mono());
         assert_eq!(header.frame_len as usize, 417 + 1);
         assert_eq!(header.side_info_len(), 17);
-    }
 
-    #[test]
-    fn crc_bit_is_recorded() {
         let mut word = u32::from_be_bytes(raw(0b11, 9, 0, false));
         word &= !(1 << 16);
         let header = FrameHeader::parse(&word.to_be_bytes()).expect("valid header");
@@ -314,11 +259,7 @@ mod tests {
 
     #[test]
     fn headers_round_trip_through_bytes() {
-        for (bits, _version) in [
-            (0b11, MpegVersion::V1),
-            (0b10, MpegVersion::V2),
-            (0, MpegVersion::V25),
-        ] {
+        for bits in [0b11, 0b10, 0] {
             for rate_index in 0..3 {
                 for bitrate_index in 1..=14 {
                     for mono in [false, true] {

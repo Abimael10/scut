@@ -4,17 +4,12 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use super::header::FrameHeader;
 use crate::{Error, Result};
 
-/// Length of a trailing ID3v1 tag in bytes.
 pub(crate) const ID3V1_LEN: u64 = 128;
-/// Maximum amount of leading padding accepted between a tag and the first frame.
 pub(crate) const PADDING_LIMIT: usize = 8192;
 
-/// The kind of VBR metadata header found in the first audio frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VbrHeaderKind {
-    /// A Xing header, usually written by LAME for variable bitrate streams.
     Xing,
-    /// An Info header, usually written for constant bitrate streams.
     Info,
 }
 
@@ -27,25 +22,23 @@ impl VbrHeaderKind {
     }
 }
 
-/// Fields parsed from a Xing or Info metadata block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VbrHeader {
     pub kind: VbrHeaderKind,
     pub quality: Option<u32>,
 }
 
-/// Reads the ID3v2 tag length at the start of the file, or zero when absent.
 pub(crate) fn id3v2_len(reader: &mut BufReader<File>, file_len: u64) -> Result<u64> {
     if file_len < 3 {
         return Ok(0);
     }
     let probe_len = usize::try_from(file_len.min(10)).unwrap_or(10);
-    let mut probe = vec![0u8; probe_len];
-    read_at(reader, 0, &mut probe)?;
+    let mut probe = [0u8; 10];
+    read_at(reader, 0, &mut probe[..probe_len])?;
     if &probe[..3] != b"ID3" {
         return Ok(0);
     }
-    if probe.len() < 10 {
+    if probe_len < 10 {
         return Err(Error::InvalidMp3("truncated ID3v2 tag header".to_string()));
     }
     let major = probe[3];
@@ -60,7 +53,7 @@ pub(crate) fn id3v2_len(reader: &mut BufReader<File>, file_len: u64) -> Result<u
     if probe[6..10].iter().any(|byte| byte & 0x80 != 0) {
         return Err(Error::InvalidMp3("invalid ID3v2 syncsafe size".to_string()));
     }
-    let size = syncsafe_to_u64(&probe[6..10]);
+    let size = syncsafe_to_u64([probe[6], probe[7], probe[8], probe[9]]);
     let has_footer = probe[5] & 0x10 != 0;
     let total = 10_u64
         .checked_add(size)
@@ -72,7 +65,6 @@ pub(crate) fn id3v2_len(reader: &mut BufReader<File>, file_len: u64) -> Result<u
     Ok(total)
 }
 
-/// Reports whether the file ends with an ID3v1 tag.
 pub(crate) fn has_id3v1(reader: &mut BufReader<File>, file_len: u64) -> Result<bool> {
     if file_len < ID3V1_LEN {
         return Ok(false);
@@ -82,7 +74,6 @@ pub(crate) fn has_id3v1(reader: &mut BufReader<File>, file_len: u64) -> Result<b
     Ok(&magic == b"TAG")
 }
 
-/// Finds the offset of the first frame, allowing bounded leading padding.
 pub(crate) fn find_audio_start(
     reader: &mut BufReader<File>,
     search_start: u64,
@@ -95,8 +86,9 @@ pub(crate) fn find_audio_start(
     }
     let available = audio_end - search_start;
     let window_len = usize::try_from(available.min(PADDING_LIMIT as u64)).unwrap_or(PADDING_LIMIT);
-    let mut window = vec![0u8; window_len];
-    read_at(reader, search_start, &mut window)?;
+    let mut buffer = [0u8; PADDING_LIMIT];
+    let window = &mut buffer[..window_len];
+    read_at(reader, search_start, window)?;
     let mut first_error = None;
     for offset in 0..window_len.saturating_sub(3) {
         if window[offset] != 0xFF {
@@ -124,7 +116,6 @@ pub(crate) fn find_audio_start(
     ))
 }
 
-/// Detects and parses a Xing/Info or VBRI header inside the first audio frame.
 pub(crate) fn detect_vbr(frame: &[u8], header: &FrameHeader) -> Result<Option<VbrHeader>> {
     if find_magic(frame, b"VBRI").is_some() {
         return Err(Error::UnsupportedVbr(
@@ -161,55 +152,38 @@ fn parse_vbr_block(block: &[u8], kind: VbrHeaderKind) -> Result<VbrHeader> {
         )));
     }
     let mut cursor = 8usize;
-    skip_u32(block, &mut cursor, flags & 0x01 != 0)?;
-    skip_u32(block, &mut cursor, flags & 0x02 != 0)?;
-    skip_toc(block, &mut cursor, flags & 0x04 != 0)?;
+    if flags & 0x01 != 0 {
+        cursor += 4;
+        require(block, cursor, "truncated VBR metadata field")?;
+    }
+    if flags & 0x02 != 0 {
+        cursor += 4;
+        require(block, cursor, "truncated VBR metadata field")?;
+    }
+    if flags & 0x04 != 0 {
+        cursor += 100;
+        require(block, cursor, "truncated VBR seek table")?;
+    }
     let quality = if flags & 0x08 != 0 {
-        Some(take_u32(block, &mut cursor)?)
+        cursor += 4;
+        require(block, cursor, "truncated VBR metadata field")?;
+        Some(u32::from_be_bytes([
+            block[cursor - 4],
+            block[cursor - 3],
+            block[cursor - 2],
+            block[cursor - 1],
+        ]))
     } else {
         None
     };
     Ok(VbrHeader { kind, quality })
 }
 
-fn skip_u32(block: &[u8], cursor: &mut usize, present: bool) -> Result<()> {
-    if present {
-        take_u32(block, cursor)?;
+fn require(block: &[u8], end: usize, message: &str) -> Result<()> {
+    if end > block.len() {
+        return Err(Error::InvalidMp3(message.to_string()));
     }
     Ok(())
-}
-
-fn skip_toc(block: &[u8], cursor: &mut usize, present: bool) -> Result<()> {
-    if !present {
-        return Ok(());
-    }
-    let end = cursor
-        .checked_add(100)
-        .ok_or_else(|| Error::InvalidMp3("VBR header offset overflow".to_string()))?;
-    if end > block.len() {
-        return Err(Error::InvalidMp3("truncated VBR seek table".to_string()));
-    }
-    *cursor = end;
-    Ok(())
-}
-
-fn take_u32(block: &[u8], cursor: &mut usize) -> Result<u32> {
-    let end = cursor
-        .checked_add(4)
-        .ok_or_else(|| Error::InvalidMp3("VBR header offset overflow".to_string()))?;
-    if end > block.len() {
-        return Err(Error::InvalidMp3(
-            "truncated VBR metadata field".to_string(),
-        ));
-    }
-    let value = u32::from_be_bytes([
-        block[*cursor],
-        block[*cursor + 1],
-        block[*cursor + 2],
-        block[*cursor + 3],
-    ]);
-    *cursor = end;
-    Ok(value)
 }
 
 fn find_vbr_magic(frame: &[u8]) -> Option<(usize, VbrHeaderKind)> {
@@ -240,8 +214,7 @@ fn magic_kind(bytes: &[u8]) -> Option<VbrHeaderKind> {
     }
 }
 
-pub(crate) fn syncsafe_to_u64(bytes: &[u8]) -> u64 {
-    assert!(bytes.len() >= 4, "syncsafe value needs four bytes");
+pub(crate) fn syncsafe_to_u64(bytes: [u8; 4]) -> u64 {
     (u64::from(bytes[0] & 0x7F) << 21)
         | (u64::from(bytes[1] & 0x7F) << 14)
         | (u64::from(bytes[2] & 0x7F) << 7)

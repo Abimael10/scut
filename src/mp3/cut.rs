@@ -16,10 +16,7 @@ pub struct CutResult {
     pub frame_count: usize,
 }
 
-/// Cuts whole MP3 frames without decoding. The first frame starts at or after
-/// `start_seconds`; the range ends before the first frame at or after `end_seconds`.
-/// ID3v2/ID3v1 tags are copied unchanged; a Xing/Info header is rewritten.
-/// Output is written to a temporary file and renamed only after success.
+/// Cuts whole frames; tags are copied, Xing/Info is rewritten, output is atomic.
 pub fn cut(input: &Path, output: &Path, start_seconds: u32, end_seconds: u32) -> Result<CutResult> {
     if start_seconds >= end_seconds {
         return Err(Error::InvalidRange(format!(
@@ -88,13 +85,9 @@ impl CutPlan {
         index.frames[self.first].offset
     }
 
-    fn end_offset(self, index: &Mp3Index) -> u64 {
-        let last = index.frames[self.end - 1];
-        last.offset + u64::from(last.len)
-    }
-
     fn audio_bytes(self, index: &Mp3Index) -> u64 {
-        self.end_offset(index) - self.first_offset(index)
+        let last = index.frames[self.end - 1];
+        last.offset + u64::from(last.len) - index.frames[self.first].offset
     }
 }
 
@@ -108,11 +101,22 @@ fn seconds_to_samples(seconds: u32, sample_rate: u32) -> Result<u64> {
         })
 }
 
-fn ensure_distinct_paths(input: &Path, output: &Path) -> Result<()> {
-    let resolved_input = fs::canonicalize(input).map_err(|source| Error::Read {
-        path: input.to_path_buf(),
+fn read_error(path: &Path, source: io::Error) -> Error {
+    Error::Read {
+        path: path.to_path_buf(),
         source,
-    })?;
+    }
+}
+
+fn write_error(path: &Path, source: io::Error) -> Error {
+    Error::Write {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn ensure_distinct_paths(input: &Path, output: &Path) -> Result<()> {
+    let resolved_input = fs::canonicalize(input).map_err(|source| read_error(input, source))?;
     let resolved_output = resolve_output_target(output)?;
     if resolved_input == resolved_output {
         return Err(Error::OutputConflict(format!(
@@ -128,49 +132,39 @@ fn resolve_output_target(path: &Path) -> Result<PathBuf> {
     match fs::canonicalize(path) {
         Ok(resolved) => Ok(resolved),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let file_name = path.file_name().ok_or_else(|| Error::Write {
-                path: path.to_path_buf(),
-                source: io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name"),
+            let file_name = path.file_name().ok_or_else(|| {
+                write_error(
+                    path,
+                    io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name"),
+                )
             })?;
             let parent = path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let resolved_parent = fs::canonicalize(parent).map_err(|source| Error::Write {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            let resolved_parent =
+                fs::canonicalize(parent).map_err(|source| write_error(path, source))?;
             Ok(resolved_parent.join(file_name))
         }
-        Err(source) => Err(Error::Write {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Err(source) => Err(write_error(path, source)),
     }
 }
 
 fn write_output(input: &Path, output: &Path, index: &Mp3Index, plan: &CutPlan) -> Result<()> {
-    let file = File::open(input).map_err(|source| Error::Read {
-        path: input.to_path_buf(),
-        source,
-    })?;
+    let file = File::open(input).map_err(|source| read_error(input, source))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let temp = TempOutput::create(output)?;
     let mut writer = BufWriter::with_capacity(
         64 * 1024,
-        File::create(&temp.path).map_err(|source| Error::Write {
-            path: temp.path.clone(),
-            source,
-        })?,
+        File::create(&temp.path).map_err(|source| write_error(&temp.path, source))?,
     );
 
     copy_range(&mut reader, &mut writer, 0, index.id3v2_len, input, output)?;
     if let Some(vbr) = index.vbr_frame.as_ref() {
         let metadata = build_metadata_frame(index, vbr.kind, vbr.quality, plan)?;
-        writer.write_all(&metadata).map_err(|source| Error::Write {
-            path: output.to_path_buf(),
-            source,
-        })?;
+        writer
+            .write_all(&metadata)
+            .map_err(|source| write_error(output, source))?;
     }
     copy_range(
         &mut reader,
@@ -190,10 +184,9 @@ fn write_output(input: &Path, output: &Path, index: &Mp3Index, plan: &CutPlan) -
             output,
         )?;
     }
-    writer.flush().map_err(|source| Error::Write {
-        path: output.to_path_buf(),
-        source,
-    })?;
+    writer
+        .flush()
+        .map_err(|source| write_error(output, source))?;
     drop(writer);
     temp.commit(output)
 }
@@ -205,9 +198,11 @@ struct TempOutput {
 
 impl TempOutput {
     fn create(output: &Path) -> Result<Self> {
-        let file_name = output.file_name().ok_or_else(|| Error::Write {
-            path: output.to_path_buf(),
-            source: io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name"),
+        let file_name = output.file_name().ok_or_else(|| {
+            write_error(
+                output,
+                io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name"),
+            )
         })?;
         let parent = output
             .parent()
@@ -223,28 +218,20 @@ impl TempOutput {
                     })
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(source) => {
-                    return Err(Error::Write {
-                        path: output.to_path_buf(),
-                        source,
-                    });
-                }
+                Err(source) => return Err(write_error(output, source)),
             }
         }
-        Err(Error::Write {
-            path: output.to_path_buf(),
-            source: io::Error::new(
+        Err(write_error(
+            output,
+            io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "could not create a unique temporary output file",
             ),
-        })
+        ))
     }
 
     fn commit(mut self, output: &Path) -> Result<()> {
-        fs::rename(&self.path, output).map_err(|source| Error::Write {
-            path: output.to_path_buf(),
-            source,
-        })?;
+        fs::rename(&self.path, output).map_err(|source| write_error(output, source))?;
         self.committed = true;
         Ok(())
     }
@@ -286,15 +273,9 @@ fn copy_range(
     }
     reader
         .seek(SeekFrom::Start(offset))
-        .map_err(|source| Error::Read {
-            path: input.to_path_buf(),
-            source,
-        })?;
-    let copied =
-        io::copy(&mut reader.by_ref().take(length), writer).map_err(|source| Error::Write {
-            path: output.to_path_buf(),
-            source,
-        })?;
+        .map_err(|source| read_error(input, source))?;
+    let copied = io::copy(&mut reader.by_ref().take(length), writer)
+        .map_err(|source| write_error(output, source))?;
     if copied != length {
         return Err(Error::Internal(format!(
             "copied {copied} bytes, expected {length}"

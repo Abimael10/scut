@@ -1,5 +1,3 @@
-//! MPEG Layer III parsing and frame indexing.
-
 mod cut;
 mod header;
 mod index;

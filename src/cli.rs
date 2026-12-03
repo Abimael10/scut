@@ -1,14 +1,8 @@
-//! Command-line parsing, time parsing, and UTC timestamp formatting.
-//!
-//! Everything here uses only the Rust standard library.
-
 use std::ffi::OsString;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// One-line usage summary shared by help and usage errors.
 pub const USAGE: &str = "Usage: scut [OPTIONS] --input <FILE> --start <START> --end <END>";
 
-/// Static help text.
 pub const HELP: &str = "\
 Cut MP3 files without re-encoding
 
@@ -23,10 +17,8 @@ Options:
   -V, --version        Print version
 ";
 
-/// Version line printed by `--version`.
 pub const VERSION: &str = concat!("scut ", env!("CARGO_PKG_VERSION"));
 
-/// Parsed command-line arguments for a normal run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliArgs {
     pub input: OsString,
@@ -35,7 +27,6 @@ pub struct CliArgs {
     pub output: Option<OsString>,
 }
 
-/// What the command line asked the program to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseOutcome {
     Run(CliArgs),
@@ -43,10 +34,6 @@ pub enum ParseOutcome {
     Version,
 }
 
-/// Parses arguments without the program name.
-///
-/// Supports `--flag value`, `--flag=value`, `-f value`, `-fvalue`, `-h`,
-/// `--help`, `-V`, `--version`, and `--` as the end-of-options marker.
 pub fn parse_args<I>(args: I) -> Result<ParseOutcome, String>
 where
     I: IntoIterator<Item = OsString>,
@@ -92,30 +79,39 @@ struct Slots {
 
 impl Slots {
     fn finish(self) -> Result<ParseOutcome, String> {
-        let mut missing = Vec::new();
-        if self.input.is_none() {
-            missing.push("--input <FILE>");
-        }
-        if self.start.is_none() {
-            missing.push("--start <START>");
-        }
-        if self.end.is_none() {
-            missing.push("--end <END>");
-        }
-        if !missing.is_empty() {
-            let mut message = String::from("the following required arguments were not provided:");
-            for item in missing {
-                message.push_str("\n  ");
-                message.push_str(item);
+        let Slots {
+            input,
+            start,
+            end,
+            output,
+        } = self;
+        match (input, start, end) {
+            (Some(input), Some(start), Some(end)) => Ok(ParseOutcome::Run(CliArgs {
+                input,
+                start,
+                end,
+                output,
+            })),
+            (input, start, end) => {
+                let mut missing = Vec::new();
+                if input.is_none() {
+                    missing.push("--input <FILE>");
+                }
+                if start.is_none() {
+                    missing.push("--start <START>");
+                }
+                if end.is_none() {
+                    missing.push("--end <END>");
+                }
+                let mut message =
+                    String::from("the following required arguments were not provided:");
+                for item in missing {
+                    message.push_str("\n  ");
+                    message.push_str(item);
+                }
+                Err(message)
             }
-            return Err(message);
         }
-        Ok(ParseOutcome::Run(CliArgs {
-            input: self.input.expect("checked above"),
-            start: self.start.expect("checked above"),
-            end: self.end.expect("checked above"),
-            output: self.output,
-        }))
     }
 
     fn set_input(&mut self, value: OsString) -> Result<(), String> {
@@ -172,11 +168,12 @@ where
         .next()
         .ok_or_else(|| format!("unexpected argument '{text}' found"))?;
     let rest = &text[index + flag.len_utf8()..];
+    let inline = (!rest.is_empty()).then(|| rest.strip_prefix('=').unwrap_or(rest));
     match flag {
-        'i' => slots.set_input(take_attached_os(rest, iterator, "--input <FILE>")?),
-        's' => slots.set_start(take_attached_string(rest, iterator, "--start <START>")?),
-        'e' => slots.set_end(take_attached_string(rest, iterator, "--end <END>")?),
-        'o' => slots.set_output(take_attached_os(rest, iterator, "--output <FILE>")?),
+        'i' => slots.set_input(take_os(inline, iterator, "--input <FILE>")?),
+        's' => slots.set_start(take_string(inline, iterator, "--start <START>")?),
+        'e' => slots.set_end(take_string(inline, iterator, "--end <END>")?),
+        'o' => slots.set_output(take_os(inline, iterator, "--output <FILE>")?),
         _ => Err(format!("unexpected argument '-{flag}' found")),
     }
 }
@@ -203,41 +200,21 @@ where
         .map_err(|_| format!("invalid UTF-8 value for '{name}'"))
 }
 
-fn take_attached_os<I>(rest: &str, iterator: &mut I, name: &str) -> Result<OsString, String>
-where
-    I: Iterator<Item = OsString>,
-{
-    if rest.is_empty() {
-        return take_os(None, iterator, name);
-    }
-    let value = rest.strip_prefix('=').unwrap_or(rest);
-    Ok(OsString::from(value))
-}
-
-fn take_attached_string<I>(rest: &str, iterator: &mut I, name: &str) -> Result<String, String>
-where
-    I: Iterator<Item = OsString>,
-{
-    let value = take_attached_os(rest, iterator, name)?;
-    value
-        .into_string()
-        .map_err(|_| format!("invalid UTF-8 value for '{name}'"))
-}
-
-/// Parses `MM:SS` or a whole number of seconds.
 pub fn parse_time(value: &str) -> Result<u32, String> {
     let value = value.trim();
     if value.is_empty() {
         return Err("Invalid time format: Time string cannot be empty".to_string());
     }
-    match value.split(':').collect::<Vec<_>>().as_slice() {
-        [seconds] => seconds
+    let mut parts = value.split(':');
+    let first = parts.next().unwrap_or_default();
+    match (parts.next(), parts.next()) {
+        (None, _) => first
             .parse()
-            .map_err(|_| format!("Invalid time format: Invalid seconds value: '{seconds}'")),
-        [minutes, seconds] => {
-            let minutes: u32 = minutes
+            .map_err(|_| format!("Invalid time format: Invalid seconds value: '{first}'")),
+        (Some(seconds), None) => {
+            let minutes: u32 = first
                 .parse()
-                .map_err(|_| format!("Invalid time format: Invalid minutes value: '{minutes}'"))?;
+                .map_err(|_| format!("Invalid time format: Invalid minutes value: '{first}'"))?;
             let seconds: u32 = seconds
                 .parse()
                 .map_err(|_| format!("Invalid time format: Invalid seconds value: '{seconds}'"))?;
@@ -257,7 +234,6 @@ pub fn parse_time(value: &str) -> Result<u32, String> {
     }
 }
 
-/// Rejects a start time that is not before the end time.
 pub fn validate_time_range(start_seconds: u32, end_seconds: u32) -> Result<(), String> {
     if start_seconds >= end_seconds {
         return Err(format!(
@@ -268,7 +244,6 @@ pub fn validate_time_range(start_seconds: u32, end_seconds: u32) -> Result<(), S
     Ok(())
 }
 
-/// Formats the current UTC time as `YYYYMMDD_HHMMSS`.
 pub fn format_utc_timestamp(now: SystemTime) -> String {
     let seconds = now
         .duration_since(UNIX_EPOCH)
@@ -316,10 +291,10 @@ mod tests {
     }
 
     fn run(args: &[&str]) -> CliArgs {
-        match parse(args).expect("valid arguments") {
-            ParseOutcome::Run(arguments) => arguments,
-            other => panic!("expected a run, got {other:?}"),
-        }
+        let ParseOutcome::Run(arguments) = parse(args).expect("valid arguments") else {
+            panic!("expected a run");
+        };
+        arguments
     }
 
     #[test]
@@ -330,53 +305,25 @@ mod tests {
             end: "2:00".to_string(),
             output: Some(OsString::from("out.mp3")),
         };
-        assert_eq!(
-            run(&[
-                "--input",
-                "input.mp3",
-                "--start",
-                "1:00",
-                "--end",
-                "2:00",
-                "--output",
-                "out.mp3",
-            ]),
-            expected
-        );
-        assert_eq!(
-            run(&[
-                "-i",
-                "input.mp3",
-                "-s",
-                "1:00",
-                "-e",
-                "2:00",
-                "-o",
-                "out.mp3",
-            ]),
-            expected
-        );
-        assert_eq!(
-            run(&[
-                "--input=input.mp3",
-                "--start=1:00",
-                "--end=2:00",
-                "--output=out.mp3",
-            ]),
-            expected
-        );
-        assert_eq!(
-            run(&["-iinput.mp3", "-s1:00", "-e2:00", "-oout.mp3"]),
-            expected
-        );
+        for line in [
+            "--input input.mp3 --start 1:00 --end 2:00 --output out.mp3",
+            "-i input.mp3 -s 1:00 -e 2:00 -o out.mp3",
+            "--input=input.mp3 --start=1:00 --end=2:00 --output=out.mp3",
+            "-iinput.mp3 -s1:00 -e2:00 -oout.mp3",
+        ] {
+            let args: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(run(&args), expected);
+        }
     }
 
     #[test]
     fn help_and_version_win_over_required_arguments() {
-        assert_eq!(parse(&["--help"]).unwrap(), ParseOutcome::Help);
-        assert_eq!(parse(&["-h"]).unwrap(), ParseOutcome::Help);
-        assert_eq!(parse(&["--version"]).unwrap(), ParseOutcome::Version);
-        assert_eq!(parse(&["-V"]).unwrap(), ParseOutcome::Version);
+        for flag in ["--help", "-h"] {
+            assert_eq!(parse(&[flag]).unwrap(), ParseOutcome::Help);
+        }
+        for flag in ["--version", "-V"] {
+            assert_eq!(parse(&[flag]).unwrap(), ParseOutcome::Version);
+        }
     }
 
     #[test]
@@ -412,30 +359,28 @@ mod tests {
 
     #[test]
     fn times_accept_both_formats_and_trim_space() {
-        assert_eq!(parse_time("30").unwrap(), 30);
-        assert_eq!(parse_time("1:15").unwrap(), 75);
-        assert_eq!(parse_time(" 0:30 ").unwrap(), 30);
-        assert_eq!(parse_time("00:00").unwrap(), 0);
-        assert_eq!(parse_time("4294967295").unwrap(), u32::MAX);
+        for (text, expected) in [
+            ("30", 30),
+            ("1:15", 75),
+            (" 0:30 ", 30),
+            ("00:00", 0),
+            ("4294967295", u32::MAX),
+        ] {
+            assert_eq!(parse_time(text).unwrap(), expected);
+        }
     }
 
     #[test]
     fn invalid_times_keep_the_existing_messages() {
-        assert!(parse_time("")
-            .unwrap_err()
-            .contains("Time string cannot be empty"));
-        assert!(parse_time("1:2:3")
-            .unwrap_err()
-            .contains("Expected format 'MM:SS' or 'SS'"));
-        assert!(parse_time("abc")
-            .unwrap_err()
-            .contains("Invalid seconds value: 'abc'"));
-        assert!(parse_time("1:60")
-            .unwrap_err()
-            .contains("Seconds must be 0-59, got 60"));
-        assert!(parse_time("4294967295:1")
-            .unwrap_err()
-            .contains("Time value is too large"));
+        for (text, message) in [
+            ("", "Time string cannot be empty"),
+            ("1:2:3", "Expected format 'MM:SS' or 'SS'"),
+            ("abc", "Invalid seconds value: 'abc'"),
+            ("1:60", "Seconds must be 0-59, got 60"),
+            ("4294967295:1", "Time value is too large"),
+        ] {
+            assert!(parse_time(text).unwrap_err().contains(message));
+        }
     }
 
     #[test]
